@@ -4,6 +4,9 @@
 
 Safety release. Nothing here changes the CAN protocol that was ported from M3C-Flasher; it adds checks around it. These changes are tested against the offline simulator only and still need testing on a real ECU with a BDM programmer at hand.
 
+### Removed
+- **Linux support.** OpenM3C is now Windows-only. The Linux OpenPort serial backend (`/dev/ttyACM0`) had never been tested on hardware, and the SocketCAN backend was removed with it. The `serialport` and `socketcan` dependencies are gone. A 0.1 settings file that selected the serial device now opens with the J2534 device selected.
+
 ### Write safety
 - After a write, the whole flash is read back and compared with the image. A mismatch shows a "Flash Verify Failed" warning with the first bad block.
 - Section 2 (pages `0x7E`/`0x7F`, system and boot code) is no longer erased by default. It is read and compared first: skipped if unchanged, refused if changed unless **Include boot section** is ticked.
@@ -18,7 +21,7 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 - Error messages no longer contain the key that was tried.
 
 ### Key store
-- Settings, keys and logs moved to a per-user data folder (`%APPDATA%\OpenM3C`, `~/.config/openm3c`). 0.1 files are copied over on first start.
+- Settings, keys and logs moved to a per-user data folder (`%APPDATA%\OpenM3C`). 0.1 files are copied over on first start.
 - The key store is written atomically (temp file + rename). Save errors are shown instead of ignored.
 - An unreadable key store is renamed to `openm3c_keys.json.corrupt-<date>` and reported, instead of being silently replaced.
 - **Save .bin** stores the file's own seed/key pair, never a key typed into the box.
@@ -28,5 +31,5 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 ### Other
 - Check / Fix CRC reports read, repair and save errors, lists the changed headers, and is disabled while busy.
 - The window title shows the crate version (was hard-coded `1.2.0`).
-- CI: GitHub Actions builds and tests on 32-bit Windows and Linux, with `clippy -D warnings`.
+- CI: GitHub Actions builds and tests on 32-bit Windows with `clippy -D warnings`, and uploads the exe.
 - Simulator now checks the key stored in its image for both seeds, and can inject a corrupted block, low voltage, or behave like a real ECU, for tests.

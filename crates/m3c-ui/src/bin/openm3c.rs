@@ -1,5 +1,5 @@
 //! `OpenM3C` — Continental M3C CAN Flasher for Tactrix OpenPort 2.0
-//! (Windows 32-bit J2534 & Linux Serial / SocketCAN).
+//! (Windows 32-bit J2534).
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -21,7 +21,7 @@ use m3c_core::flasher::{
     DEFAULT_MIN_VBATT_MV,
 };
 use m3c_core::{CanTransport, M3C_FLASH_SIZE};
-use m3c_transport::{list_serial_ports, open_transport, BackendKind};
+use m3c_transport::{open_transport, BackendKind};
 use serde::{Deserialize, Serialize};
 
 const ICON_PNG: &[u8] = include_bytes!("../../assets/openm3c_icon.png");
@@ -35,17 +35,11 @@ fn app_base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Per-user data folder (`%APPDATA%\OpenM3C`, `$XDG_CONFIG_HOME/openm3c` or
-/// `~/.config/openm3c`). Falls back to the exe folder if none is available.
-/// Keeping data out of the exe folder means saves work under Program Files.
+/// Per-user data folder (`%APPDATA%\OpenM3C`). Falls back to the exe folder
+/// if it is not available. Keeping data out of the exe folder means saves
+/// work under Program Files.
 fn app_data_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("OpenM3C"));
-    #[cfg(not(target_os = "windows"))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .map(|d| d.join("openm3c"));
     match base {
         Some(d) if std::fs::create_dir_all(&d).is_ok() => d,
         _ => app_base_dir(),
@@ -111,10 +105,6 @@ fn open_folder_in_os(dir: &PathBuf) {
     {
         let _ = Command::new("explorer").arg(dir).spawn();
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xdg-open").arg(dir).spawn();
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -153,19 +143,7 @@ fn total_ram_mb() -> Option<u64> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn total_ram_mb() -> Option<u64> {
-    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
-        }
-    }
-    None
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(target_os = "windows"))]
 fn total_ram_mb() -> Option<u64> {
     None
 }
@@ -232,12 +210,16 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// Settings format version. 2 = 0.2.0 (device list is J2534, Simulator).
+const SETTINGS_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppSettings {
+    /// Missing in 0.1 files (read as 0).
+    #[serde(default)]
+    settings_version: u32,
     device_configured: bool,
     backend_idx: usize,
-    serial_port: String,
-    socketcan_iface: String,
     add_vin_to_filename: bool,
     add_datetime_to_filename: bool,
     selected_ecu_idx: usize,
@@ -247,12 +229,11 @@ struct AppSettings {
 }
 
 impl AppSettings {
-    fn default_with_port(default_port: String) -> Self {
+    fn new_default() -> Self {
         Self {
+            settings_version: SETTINGS_VERSION,
             device_configured: false,
             backend_idx: 0,
-            serial_port: default_port,
-            socketcan_iface: "can0".into(),
             add_vin_to_filename: true,
             add_datetime_to_filename: true,
             selected_ecu_idx: 0,
@@ -260,14 +241,27 @@ impl AppSettings {
         }
     }
 
-    fn load_or_default(default_port: String) -> (Self, bool) {
+    fn load_or_default() -> (Self, bool) {
         let p = settings_path();
         if let Ok(text) = std::fs::read_to_string(&p) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+            if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                cfg.migrate();
                 return (cfg, true);
             }
         }
-        (Self::default_with_port(default_port), false)
+        (Self::new_default(), false)
+    }
+
+    /// 0.1 device list was [J2534, OpenPort Serial, Simulator]; 0.2 is
+    /// [J2534, Simulator]. The removed serial choice maps to J2534.
+    fn migrate(&mut self) {
+        if self.settings_version < 2 {
+            self.backend_idx = match self.backend_idx {
+                2 => 1,
+                _ => 0,
+            };
+            self.settings_version = SETTINGS_VERSION;
+        }
     }
 
     fn save(&self) -> std::io::Result<()> {
@@ -1208,21 +1202,15 @@ impl OpenM3cApp {
         });
 
         let (tx, rx) = spawn_flash_worker(cc.egui_ctx.clone());
-        let default_port = list_serial_ports().into_iter().next().unwrap_or_else(|| {
-            if cfg!(target_os = "linux") {
-                "/dev/ttyACM0".into()
-            } else {
-                "COM3".into()
-            }
-        });
 
-        let (mut settings, existed) = AppSettings::load_or_default(default_port);
+        // Copy 0.1 files from the exe folder BEFORE loading anything.
+        let migration_notes = migrate_legacy_files();
+        let (mut settings, existed) = AppSettings::load_or_default();
         if settings.selected_ecu_idx >= ECU_FAMILIES.len() || !ECU_FAMILIES[settings.selected_ecu_idx].enabled {
             settings.selected_ecu_idx = 0;
         }
         let show_first_run_prompt = !existed && !settings.device_configured;
         let draft_settings = settings.clone();
-        let migration_notes = migrate_legacy_files();
         let (key_store, key_store_warning) = KeyStore::load_or_default();
         let key_input = key_store.active_key.clone();
 
@@ -1548,31 +1536,19 @@ impl OpenM3cApp {
         }
     }
 
-    // Entries depend on the target OS, hence push instead of vec![].
-    #[allow(clippy::vec_init_then_push)]
-    fn backend_options_for(&self, s: &AppSettings) -> Vec<(&'static str, BackendKind)> {
-        #[allow(unused_mut)]
-        let mut opts = Vec::new();
-        #[cfg(target_os = "windows")]
-        opts.push((
-            "Tactrix Inc. - OpenPort 2.0 J2534 ISO/CAN",
-            BackendKind::WindowsOpenPortJ2534,
-        ));
-        opts.push((
-            "Tactrix OpenPort 2.0 Serial (/dev/ttyACM0)",
-            BackendKind::OpenPortSerial(s.serial_port.clone()),
-        ));
-        #[cfg(target_os = "linux")]
-        opts.push((
-            "Linux SocketCAN (can0)",
-            BackendKind::LinuxSocketCan(s.socketcan_iface.clone()),
-        ));
-        opts.push(("Offline M3C ECU Simulator", BackendKind::Simulator));
-        opts
+    fn backend_options() -> Vec<(&'static str, BackendKind)> {
+        vec![
+            #[cfg(target_os = "windows")]
+            (
+                "Tactrix Inc. - OpenPort 2.0 J2534 ISO/CAN",
+                BackendKind::WindowsOpenPortJ2534,
+            ),
+            ("Offline M3C ECU Simulator", BackendKind::Simulator),
+        ]
     }
 
     fn selected_backend(&self) -> (&'static str, BackendKind) {
-        let opts = self.backend_options_for(&self.settings);
+        let opts = Self::backend_options();
         let idx = self.settings.backend_idx.min(opts.len() - 1);
         opts[idx].clone()
     }
@@ -2749,7 +2725,7 @@ impl eframe::App for OpenM3cApp {
                 .show(ctx, |ui| {
                     ui.set_min_width(410.0);
                     ui.label(RichText::new("Devices:").strong());
-                    let opts = self.backend_options_for(&self.draft_settings);
+                    let opts = Self::backend_options();
                     if self.draft_settings.backend_idx >= opts.len() {
                         self.draft_settings.backend_idx = 0;
                     }
@@ -2762,22 +2738,6 @@ impl eframe::App for OpenM3cApp {
                             }
                         });
 
-                    let chosen = opts[self.draft_settings.backend_idx].1.clone();
-                    if matches!(chosen, BackendKind::OpenPortSerial(_)) {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Serial Port:");
-                            ui.text_edit_singleline(&mut self.draft_settings.serial_port);
-                        });
-                    }
-                    #[cfg(target_os = "linux")]
-                    if matches!(chosen, BackendKind::LinuxSocketCan(_)) {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("SocketCAN Interface:");
-                            ui.text_edit_singleline(&mut self.draft_settings.socketcan_iface);
-                        });
-                    }
 
                     ui.add_space(10.0);
                     ui.separator();
@@ -3029,5 +2989,46 @@ impl eframe::App for OpenM3cApp {
         if close_err {
             self.error_popup = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v01_settings(backend_idx: usize) -> AppSettings {
+        // A 0.1 settings file: no version, old serial fields (ignored now)
+        let json = format!(
+            r#"{{"device_configured":true,"backend_idx":{},"serial_port":"COM3",
+                "socketcan_iface":"can0","add_vin_to_filename":true,
+                "add_datetime_to_filename":true,"selected_ecu_idx":0}}"#,
+            backend_idx
+        );
+        let mut s: AppSettings = serde_json::from_str(&json).unwrap();
+        s.migrate();
+        s
+    }
+
+    #[test]
+    fn v01_device_choices_map_to_new_list() {
+        assert_eq!(v01_settings(0).backend_idx, 0); // J2534 stays J2534
+        assert_eq!(v01_settings(1).backend_idx, 0); // removed serial -> J2534
+        assert_eq!(v01_settings(2).backend_idx, 1); // Simulator stays Simulator
+        assert_eq!(v01_settings(2).settings_version, SETTINGS_VERSION);
+        assert!(!v01_settings(0).show_keys_in_log);
+    }
+
+    #[test]
+    fn current_settings_are_not_remapped() {
+        let mut s = AppSettings::new_default();
+        s.backend_idx = 1;
+        s.migrate();
+        assert_eq!(s.backend_idx, 1);
+    }
+
+    #[test]
+    fn keys_hidden_in_logs_by_default() {
+        assert!(!key_for_log([1, 2, 3, 4], false).contains("01"));
+        assert_eq!(key_for_log([1, 2, 3, 4], true), "01 02 03 04");
     }
 }

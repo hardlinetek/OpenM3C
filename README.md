@@ -12,7 +12,7 @@
 > **No Seed-Key Algorithm Yet (Static Key Required)**
 > OpenM3C **does not currently contain the Continental M3C seed-key algorithm** to unlock an unknown ECU from scratch. It relies on the ECU's static 4-byte security key (`0x3FE5C..0x3FE5F`) being provided by the user, which requires an existing 256 KB read of that specific ECU (to extract its key via **Open .bin...**) or manual entry of its 4-byte key.
 
-Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husqvarna, and GasGas 2-stroke TPI motorcycles (`150 / 250 / 300 TPI`, 2018–2023), built in Rust for **Tactrix OpenPort 2.0** (Windows 32-bit J2534 `op20pt32.dll`, Linux `/dev/ttyACM0`, and Linux SocketCAN `can0`).
+Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husqvarna, and GasGas 2-stroke TPI motorcycles (`150 / 250 / 300 TPI`, 2018–2023), built in Rust for **Tactrix OpenPort 2.0** on **Windows** (32-bit J2534 `op20pt32.dll`).
 
 ---
 
@@ -20,7 +20,7 @@ Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husq
 
 - **Native Tactrix OpenPort 2.0 Support**:
   - Windows 32-bit J2534 (`op20pt32.dll`) raw 500 kbps CAN (`0x7E0` / `0x7E8`), battery voltage readout (`READ_VBATT`), and adapter firmware/DLL version detection.
-  - Linux OpenPort 2.0 serial (`/dev/ttyACM0`) and `SocketCAN` (`can0`).
+  - Windows only: Tactrix ships the J2534 driver for Windows only. (Linux support was removed in 0.2.0.)
   - Built-in **Offline M3C ECU Simulator** for safe testing without connecting to a bike.
 - **ECU Identification & Diagnostics**:
   - Read-only `KWP 0x1A` identification (VIN, Calibration/Hardware ID, Flash Date, Part/Boot version).
@@ -52,10 +52,7 @@ OpenM3C does not calculate keys. It looks the key up from your key store, from a
 
 ## Data Folder
 
-Settings, `openm3c_keys.json` and session logs are stored per user:
-
-- Windows: `%APPDATA%\OpenM3C`
-- Linux: `$XDG_CONFIG_HOME/openm3c` (usually `~/.config/openm3c`)
+Settings, `openm3c_keys.json` and session logs are stored per user in `%APPDATA%\OpenM3C`.
 
 On first start, 0.2 copies `openm3c_settings.json` and `openm3c_keys.json` from the exe folder (the 0.1 location) if they exist. The originals are left in place. If the key store cannot be read, it is renamed to `openm3c_keys.json.corrupt-<date>` instead of being overwritten.
 
@@ -72,7 +69,7 @@ On first start, 0.2 copies `openm3c_settings.json` and `openm3c_keys.json` from 
 
 ---
 
-## Building from Source
+## Building from Source (Windows)
 
 ### Windows (32-bit x86 — required for Tactrix `op20pt32.dll`)
 ```powershell
@@ -80,16 +77,6 @@ rustup target add i686-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc --bin OpenM3C
 ```
 Output executable: `target\i686-pc-windows-msvc\release\OpenM3C.exe`
-
-### Linux (`/dev/ttyACM0` or SocketCAN `can0`)
-```bash
-sudo apt install pkg-config libudev-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-cargo build --release --bin OpenM3C
-```
-For SocketCAN adapters:
-```bash
-sudo ip link set can0 up type can bitrate 500000
-```
 
 ### Running Tests
 ```powershell

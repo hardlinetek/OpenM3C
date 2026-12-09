@@ -51,7 +51,7 @@ impl CanFrame {
 }
 
 /// Abstract CAN bus transport implemented by OS backends (Windows J2534,
-/// Linux OpenPort `/dev/ttyACM0`, Linux SocketCAN, or offline Simulator).
+/// or the offline Simulator).
 pub trait CanTransport: Send {
     /// Human-readable backend name (e.g. "Tactrix OpenPort 2.0 (J2534)").
     fn name(&self) -> String;
