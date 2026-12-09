@@ -84,6 +84,18 @@ cargo test --target i686-pc-windows-msvc
 ```
 The simulator tests cover connect without a key, a wrong key, wrong VIN, low voltage, the boot-section guard, and verify-after-write detecting a corrupted block. Set `M3C_TEST_BIN` to a stock 256 KB read to also run the real-image checksum test.
 
+### Releasing
+Merging to `main` never publishes anything. To make a release:
+
+1. Set the version in `Cargo.toml` (`[workspace.package] version`) and add a matching `## X.Y.Z` section to `CHANGELOG.md`.
+2. Tag and push:
+   ```powershell
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+3. The **Release** workflow checks that the tag matches the version, runs clippy and the tests, builds `OpenM3C-vX.Y.Z-windows-x86.exe` with a `.sha256` file, and creates a **draft** release using that changelog section as the notes.
+4. Review the draft on the Releases page and click **Publish release**.
+
 ---
 
 ## Safety & Disclaimer
