@@ -16,7 +16,7 @@ jobs:
     name: Windows (32-bit, J2534)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-pc-windows-msvc
@@ -28,7 +28,7 @@ jobs:
         run: cargo test --target i686-pc-windows-msvc
       - name: Build release
         run: cargo build --release --target i686-pc-windows-msvc --bin OpenM3C
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: OpenM3C-windows-x86
           path: target/i686-pc-windows-msvc/release/OpenM3C.exe
