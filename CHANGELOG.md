@@ -32,4 +32,5 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 - Check / Fix CRC reports read, repair and save errors, lists the changed headers, and is disabled while busy.
 - The window title shows the crate version (was hard-coded `1.2.0`).
 - CI: GitHub Actions builds and tests on 32-bit Windows with `clippy -D warnings`, and uploads the exe.
+- Release workflow: pushing a `vX.Y.Z` tag builds the exe and creates a draft GitHub Release with this changelog's notes.
 - Simulator now checks the key stored in its image for both seeds, and can inject a corrupted block, low voltage, or behave like a real ECU, for tests.
