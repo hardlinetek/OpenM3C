@@ -19,8 +19,8 @@ pub const M3C_SEED_OFFSET: usize = 0x3FE58;
 /// File offset of the static 4-byte ECU security key in a 256 KB M3C `.bin`.
 pub const M3C_KEY_OFFSET: usize = 0x3FE5C;
 
-/// Legacy linear fallback constants used by the offline simulator when no
-/// user-entered or `.bin`-loaded 4-byte key is present.
+/// Linear formula used ONLY by the offline simulator. It is not the
+/// Continental algorithm, and it is never sent to a real ECU.
 const KEY_MUL: u32 = 0xFCA5_58A3;
 const KEY_ADD: u32 = 0x87FF_95C5;
 
@@ -115,7 +115,55 @@ pub struct WriteFlashResult {
     pub checksum_fixed: bool,
     pub checksum_report: ChecksumReport,
     pub blocks_written: usize,
+    /// `true` if Section 2 (pages 0x7E/0x7F, boot) was erased and rewritten.
+    pub boot_section_written: bool,
 }
+
+/// Options for [`M3cFlasher::write_full_flash`].
+#[derive(Debug, Clone)]
+pub struct WriteOptions {
+    /// Erase and rewrite Section 2 (pages 0x7E/0x7F: system code, boot code and
+    /// reset vectors). When `false` (the default), Section 2 is read from the
+    /// ECU first: if it already matches the image it is skipped, otherwise the
+    /// write is refused before anything is erased.
+    pub include_boot_section: bool,
+    /// Refuse to start if the adapter reports a supply voltage below this
+    /// (millivolts). `None` disables the check. Adapters that cannot read the
+    /// voltage are not blocked.
+    pub min_vbatt_mv: Option<u32>,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self {
+            include_boot_section: false,
+            min_vbatt_mv: Some(DEFAULT_MIN_VBATT_MV),
+        }
+    }
+}
+
+/// Minimum supply voltage for a write (12.0 V).
+pub const DEFAULT_MIN_VBATT_MV: u32 = 12_000;
+
+/// Result of comparing the ECU's flash with an expected image.
+#[derive(Debug, Clone)]
+pub struct VerifyReport {
+    /// Blocks (16-bit block address) whose contents differ from the image.
+    pub mismatched_blocks: Vec<u16>,
+    /// Blocks that could not be read back.
+    pub unreadable_blocks: Vec<u16>,
+}
+
+impl VerifyReport {
+    pub fn ok(&self) -> bool {
+        self.mismatched_blocks.is_empty() && self.unreadable_blocks.is_empty()
+    }
+}
+
+/// Section 1 (application & calibration) block range.
+const SECTION1_BLOCKS: (u16, u16) = (0x7800, 0x79FF);
+/// Section 2 (system & boot) block range.
+const SECTION2_BLOCKS: (u16, u16) = (0x7E00, 0x7FFF);
 
 /// Compute 4-byte big-endian security key from 4-byte big-endian seed.
 pub fn compute_key_from_seed(seed: [u8; 4]) -> [u8; 4] {
@@ -177,15 +225,38 @@ impl M3cFlasher {
     /// Priority:
     /// 1. User-saved / `.bin`-loaded `(Seed -> Key)` store (`self.known_keys`)
     /// 2. User-entered/saved 4-byte manual key (`self.manual_key`)
-    /// 3. Legacy linear fallback (`compute_key_from_seed`, used by offline simulator)
-    pub fn resolve_key_for_seed(&self, seed: [u8; 4]) -> ([u8; 4], &'static str) {
+    /// 3. Simulator formula, only when `simulator` is `true`
+    ///
+    /// Returns `None` when no key is available, so nothing is sent to a real ECU.
+    pub fn resolve_key_for_seed(
+        &self,
+        seed: [u8; 4],
+        simulator: bool,
+    ) -> Option<([u8; 4], &'static str)> {
         if let Some(&k) = self.known_keys.get(&seed) {
-            return (k, "saved key store");
+            return Some((k, "saved key store"));
         }
         if let Some(k) = self.manual_key {
-            return (k, "manual 4-byte key");
+            return Some((k, "manual 4-byte key"));
         }
-        (compute_key_from_seed(seed), "simulator fallback")
+        if simulator {
+            return Some((compute_key_from_seed(seed), "simulator formula"));
+        }
+        None
+    }
+
+    fn has_any_key(&self) -> bool {
+        !self.known_keys.is_empty() || self.manual_key.is_some()
+    }
+
+    fn no_key_error(seed: Option<[u8; 4]>) -> M3cError {
+        let seed_txt = seed
+            .map(|s| format!(" for seed {}", format_bytes4(s)))
+            .unwrap_or_default();
+        M3cError::Locked(format!(
+            "No 4-byte security key{}. Open this ECU's own .bin or enter its key. Nothing was sent to unlock the ECU.",
+            seed_txt
+        ))
     }
 
     pub fn release(&mut self) {
@@ -330,7 +401,9 @@ impl M3cFlasher {
                     && frame.data[1] == 0xA0
                 {
                     let seed = [frame.data[2], frame.data[3], frame.data[4], frame.data[5]];
-                    let (key, source) = self.resolve_key_for_seed(seed);
+                    let (key, source) = self
+                        .resolve_key_for_seed(seed, transport.is_simulator())
+                        .ok_or_else(|| Self::no_key_error(Some(seed)))?;
                     self.last_seed = Some(seed);
                     self.last_key = Some(key);
                     thread::sleep(Duration::from_millis(10));
@@ -342,9 +415,8 @@ impl M3cFlasher {
                         .ok_or_else(|| M3cError::NoResponse("Seed1 key ack".into()))?;
                     if ack[1] != 0xA0 {
                         return Err(M3cError::Protocol(format!(
-                            "Seed1 key rejected (seed {}, tried key {} from {}, reply {:02X?}). Enter this ECU's 4-byte key or open its stock .bin.",
+                            "Seed1 key rejected (seed {}, key from {}, reply {:02X?}). Enter this ECU's 4-byte key or open its stock .bin.",
                             format_bytes4(seed),
-                            format_bytes4(key),
                             source,
                             ack
                         )));
@@ -373,9 +445,22 @@ impl M3cFlasher {
             if let Some(resp) = Self::wait_response(transport, 300)? {
                 if resp[0] == 0x01 && resp[1] == 0xFF {
                     let seed = [resp[2], resp[3], resp[4], resp[5]];
-                    let (key, _) = self.resolve_key_for_seed(seed);
+                    let (key, source) = self
+                        .resolve_key_for_seed(seed, transport.is_simulator())
+                        .ok_or_else(|| Self::no_key_error(Some(seed)))?;
                     Self::send8(transport, [0x01, 0xFF, key[0], key[1], key[2], key[3], 0, 0])?;
-                    let _ = Self::wait_response(transport, 300)?;
+                    // The positive reply is not documented, so only an explicit
+                    // negative response (0x7F) is treated as a rejection.
+                    if let Some(ack) = Self::wait_response(transport, 300)? {
+                        if ack[1] == 0x7F {
+                            return Err(M3cError::Protocol(format!(
+                                "Seed2 key rejected (seed {}, key from {}, reply {:02X?})",
+                                format_bytes4(seed),
+                                source,
+                                ack
+                            )));
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -466,6 +551,11 @@ impl M3cFlasher {
     ) -> Result<EcuInfo> {
         self.connected = false;
         self.needs_reauth = false;
+
+        // Never enter flash mode on a real ECU without a key to answer the seed.
+        if !transport.is_simulator() && !self.has_any_key() {
+            return Err(Self::no_key_error(None));
+        }
 
         progress(FlashProgress {
             phase: "Connect".into(),
@@ -568,6 +658,25 @@ impl M3cFlasher {
     pub fn read_full_flash(
         &mut self,
         transport: &mut dyn CanTransport,
+        progress: impl FnMut(FlashProgress),
+    ) -> Result<ReadFlashResult> {
+        let mut res = self.read_regions(
+            transport,
+            &[SECTION1_BLOCKS, SECTION2_BLOCKS],
+            "Reading Flash",
+            progress,
+        )?;
+        res.checksum = crate::checksum::verify_checksums(&res.data).ok();
+        Ok(res)
+    }
+
+    /// Read the given inclusive block-address ranges into a 256 KB buffer
+    /// (blocks not read stay `0xFF`). `checksum` is left `None`.
+    fn read_regions(
+        &mut self,
+        transport: &mut dyn CanTransport,
+        regions: &[(u16, u16)],
+        phase: &str,
         mut progress: impl FnMut(FlashProgress),
     ) -> Result<ReadFlashResult> {
         if !self.connected {
@@ -582,18 +691,25 @@ impl M3cFlasher {
         }
 
         let mut bin = vec![0xFFu8; M3C_FLASH_SIZE];
-        let regions = [(0x7800u16, 0x79FFu16), (0x7E00u16, 0x7FFFu16)];
-        let total_blocks = 1024usize;
+        let total_blocks: usize = regions
+            .iter()
+            .map(|&(s, e)| (e - s) as usize + 1)
+            .sum();
         let mut done = 0usize;
         let mut blocks_ok = 0usize;
         let mut failed = Vec::new();
 
-        for (start_addr, end_addr) in regions {
+        for &(start_addr, end_addr) in regions {
             for addr in start_addr..=end_addr {
                 let mut block_buf = [0xFFu8; 256];
                 let mut received = 0usize;
 
-                for _retry in 0..3 {
+                for retry in 0..3 {
+                    if retry > 0 {
+                        // Let any late frames from the timed-out attempt arrive,
+                        // then drop them, so they cannot shift this block's data.
+                        thread::sleep(Duration::from_millis(100));
+                    }
                     let _ = transport.clear_rx();
                     let hi = (addr >> 8) as u8;
                     let lo = (addr & 0xFF) as u8;
@@ -613,7 +729,6 @@ impl M3cFlasher {
                     if received == 32 {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(20));
                 }
 
                 if received == 32 {
@@ -626,9 +741,9 @@ impl M3cFlasher {
                 }
 
                 done += 1;
-                if done % 16 == 0 || done == total_blocks {
+                if done.is_multiple_of(16) || done == total_blocks {
                     progress(FlashProgress {
-                        phase: "Reading Flash".into(),
+                        phase: phase.into(),
                         current: done,
                         total: total_blocks,
                         message: format!("Read {}/{} blocks (0x{:04X})", done, total_blocks, addr),
@@ -637,13 +752,51 @@ impl M3cFlasher {
             }
         }
 
-        let checksum = crate::checksum::verify_checksums(&bin).ok();
         Ok(ReadFlashResult {
             data: bin,
             blocks_ok,
             blocks_failed: failed,
-            checksum,
+            checksum: None,
         })
+    }
+
+    /// Read the ECU's flash back and compare it with `expected` block by block.
+    /// Call after [`Self::write_full_flash`]; re-authenticates as a read would.
+    pub fn verify_flash(
+        &mut self,
+        transport: &mut dyn CanTransport,
+        expected: &[u8],
+        progress: impl FnMut(FlashProgress),
+    ) -> Result<VerifyReport> {
+        if expected.len() != M3C_FLASH_SIZE {
+            return Err(M3cError::BadFileSize {
+                got: expected.len(),
+                expected: M3C_FLASH_SIZE,
+            });
+        }
+        let regions = [SECTION1_BLOCKS, SECTION2_BLOCKS];
+        let res = self.read_regions(transport, &regions, "Verifying", progress)?;
+        Ok(Self::compare_blocks(&res, expected, &regions))
+    }
+
+    fn compare_blocks(res: &ReadFlashResult, expected: &[u8], regions: &[(u16, u16)]) -> VerifyReport {
+        let mut mismatched_blocks = Vec::new();
+        for &(s, e) in regions {
+            for addr in s..=e {
+                if res.blocks_failed.contains(&addr) {
+                    continue;
+                }
+                if let Some(off) = addr_to_bin_offset(addr) {
+                    if res.data[off..off + 256] != expected[off..off + 256] {
+                        mismatched_blocks.push(addr);
+                    }
+                }
+            }
+        }
+        VerifyReport {
+            mismatched_blocks,
+            unreadable_blocks: res.blocks_failed.clone(),
+        }
     }
 
     fn erase_sector(transport: &mut dyn CanTransport, page: u8, counter: u8) -> Result<()> {
@@ -662,7 +815,7 @@ impl M3cFlasher {
 
     fn load_buffer_256(transport: &mut dyn CanTransport, buf256: &[u8]) -> Result<()> {
         Self::send8(transport, [0x02, 0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00])?;
-        for chunk in buf256.chunks_exact(8) {
+        for chunk in buf256.as_chunks::<8>().0 {
             let mut d = [0u8; 8];
             d.copy_from_slice(chunk);
             Self::send8(transport, d)?;
@@ -695,12 +848,19 @@ impl M3cFlasher {
     /// Write a full 256 KB image to the connected ECU with full safety checks:
     /// 1. Exact size check (262,144 bytes)
     /// 2. VIN check against connected ECU VIN
-    /// 3. Automatic CRC-16/MODBUS verification and repair on an internal working copy
-    /// 4. 5-phase erase/write matching `M3C-Flasher-2.3`
+    /// 3. CRC-16/MODBUS verification and repair on an internal working copy
+    ///    (the UI asks the user to confirm any repair before calling this)
+    /// 4. Supply voltage check (`opts.min_vbatt_mv`)
+    /// 5. Section 2 (boot) guard: skipped when unchanged, refused when changed
+    ///    unless `opts.include_boot_section` is set
+    /// 6. Erase/write matching `M3C-Flasher-2.3`
+    ///
+    /// This does not read the result back: call [`Self::verify_flash`] next.
     pub fn write_full_flash(
         &mut self,
         transport: &mut dyn CanTransport,
         raw_image: &[u8],
+        opts: &WriteOptions,
         mut progress: impl FnMut(FlashProgress),
     ) -> Result<WriteFlashResult> {
         if !self.connected {
@@ -721,7 +881,48 @@ impl M3cFlasher {
         let checksum_report = fix_checksums(&mut image)?;
         let checksum_fixed = checksum_report.fixed_count > 0;
 
-        let total_steps = 1 + 128 + 1024 + 128 + 1024 + 1;
+        // 3. Supply voltage
+        if let Some(min_mv) = opts.min_vbatt_mv {
+            if let Some(mv) = transport.read_vbatt_mv() {
+                if mv < min_mv {
+                    return Err(M3cError::Protocol(format!(
+                        "Supply voltage {:.2} V is below {:.2} V. Connect a charger or bench supply (nothing was changed on ECU).",
+                        mv as f32 / 1000.0,
+                        min_mv as f32 / 1000.0
+                    )));
+                }
+            }
+        }
+
+        // 4. Section 2 (boot) guard, before anything is erased
+        let write_boot = opts.include_boot_section;
+        if !write_boot {
+            // read_regions re-authenticates first if an earlier write left
+            // the session needing it.
+            let current = self.read_regions(
+                transport,
+                &[SECTION2_BLOCKS],
+                "Checking boot section",
+                &mut progress,
+            )?;
+            let cmp = Self::compare_blocks(&current, &image, &[SECTION2_BLOCKS]);
+            if !cmp.unreadable_blocks.is_empty() {
+                return Err(M3cError::Protocol(format!(
+                    "Could not read {} block(s) of the boot section to compare (nothing was changed on ECU).",
+                    cmp.unreadable_blocks.len()
+                )));
+            }
+            if !cmp.mismatched_blocks.is_empty() {
+                return Err(M3cError::Protocol(format!(
+                    "The image changes {} block(s) of Section 2 (system/boot, first at 0x{:04X}). Writing it is only recoverable with a BDM programmer if interrupted. Tick 'Include boot section' to write it anyway (nothing was changed on ECU).",
+                    cmp.mismatched_blocks.len(),
+                    cmp.mismatched_blocks[0]
+                )));
+            }
+        }
+
+        let section_count = if write_boot { 2 } else { 1 };
+        let total_steps = 1 + section_count * (128 + 1024) + 1;
         let mut step = 0usize;
 
         // Phase 0: Preamble
@@ -746,13 +947,13 @@ impl M3cFlasher {
         ];
 
         let mut blocks_written = 0usize;
-        for (label, pages, bases) in sections {
+        for (label, pages, bases) in sections.into_iter().take(section_count) {
             // Erase 128 sectors (step by 4 blocks = 1 KB)
             for &page in &pages {
                 for c in (0u16..256).step_by(4) {
                     Self::erase_sector(transport, page, c as u8)?;
                     step += 1;
-                    if step % 16 == 0 {
+                    if step.is_multiple_of(16) {
                         progress(FlashProgress {
                             phase: format!("Erasing {}", label),
                             current: step,
@@ -771,7 +972,7 @@ impl M3cFlasher {
                     Self::confirm_block(transport, page, c as u8)?;
                     blocks_written += 1;
                     step += 2;
-                    if blocks_written % 16 == 0 {
+                    if blocks_written.is_multiple_of(16) {
                         progress(FlashProgress {
                             phase: format!("Writing {}", label),
                             current: step,
@@ -800,6 +1001,7 @@ impl M3cFlasher {
             checksum_fixed,
             checksum_report,
             blocks_written,
+            boot_section_written: write_boot,
         })
     }
 }
@@ -849,20 +1051,28 @@ mod tests {
         );
 
         let mut fl = M3cFlasher::new();
-        // No built-in real ECU keys: falls back to simulator formula until user enters/saves a key
-        let (_, src0) = fl.resolve_key_for_seed([0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(src0, "simulator fallback");
+        // Real ECU with no key: nothing to send
+        assert_eq!(fl.resolve_key_for_seed([0x01, 0x02, 0x03, 0x04], false), None);
+        // Only the simulator gets the formula
+        let (_, src0) = fl
+            .resolve_key_for_seed([0x01, 0x02, 0x03, 0x04], true)
+            .unwrap();
+        assert_eq!(src0, "simulator formula");
 
         // Manual override for an unknown seed
         fl.manual_key = Some([0x12, 0x34, 0x56, 0x78]);
-        let (k2, src2) = fl.resolve_key_for_seed([0x01, 0x02, 0x03, 0x04]);
+        let (k2, src2) = fl
+            .resolve_key_for_seed([0x01, 0x02, 0x03, 0x04], false)
+            .unwrap();
         assert_eq!(k2, [0x12, 0x34, 0x56, 0x78]);
         assert_eq!(src2, "manual 4-byte key");
 
         // User-saved pair takes top priority
         fl.known_keys
             .insert([0x01, 0x02, 0x03, 0x04], [0xAA, 0xBB, 0xCC, 0xDD]);
-        let (k3, src3) = fl.resolve_key_for_seed([0x01, 0x02, 0x03, 0x04]);
+        let (k3, src3) = fl
+            .resolve_key_for_seed([0x01, 0x02, 0x03, 0x04], false)
+            .unwrap();
         assert_eq!(k3, [0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(src3, "saved key store");
     }

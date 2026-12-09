@@ -6,6 +6,7 @@ pub mod blocks;
 pub mod checksum;
 pub mod diagnostics;
 pub mod flasher;
+pub mod sample;
 
 use std::time::Duration;
 use thiserror::Error;
@@ -50,7 +51,7 @@ impl CanFrame {
 }
 
 /// Abstract CAN bus transport implemented by OS backends (Windows J2534,
-/// Linux OpenPort `/dev/ttyACM0`, Linux SocketCAN, or offline Simulator).
+/// or the offline Simulator).
 pub trait CanTransport: Send {
     /// Human-readable backend name (e.g. "Tactrix OpenPort 2.0 (J2534)").
     fn name(&self) -> String;
@@ -76,6 +77,12 @@ pub trait CanTransport: Send {
     /// Optional adapter firmware/DLL version string (e.g. via J2534 `PassThruReadVersion`).
     fn device_version(&mut self) -> Option<String> {
         None
+    }
+
+    /// `true` only for the offline simulator. Real backends must never be sent
+    /// the simulator's made-up seed/key formula.
+    fn is_simulator(&self) -> bool {
+        false
     }
 }
 

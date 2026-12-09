@@ -9,7 +9,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use m3c_core::flasher::{addr_to_bin_offset, compute_key_from_seed};
+use m3c_core::flasher::{addr_to_bin_offset, compute_key_from_seed, extract_bin_seed_key};
+use m3c_core::sample::{synthetic_image, SAMPLE_SEED};
 use m3c_core::{
     extract_bin_vin, CanFrame, CanTransport, Result, CAN_ID_BCAST_CLT_FLT, CAN_ID_BCAST_RPM_TPS,
     CAN_ID_ECU_REQ, CAN_ID_ECU_RESP, CAN_ID_OBD_FUNC, M3C_FLASH_SIZE,
@@ -29,30 +30,38 @@ pub struct M3cSimulator {
     write_buf_pos: usize,
     last_bcast: Instant,
     start_time: Instant,
+    /// Static seed/key the simulated ECU checks (from the image, like a real M3C).
+    seed: [u8; 4],
+    key: [u8; 4],
+    /// Supply voltage reported to `read_vbatt_mv`.
+    pub vbatt_mv: u32,
+    /// Report `is_simulator() == false`, to test the real-ECU code paths.
+    pub pretend_real: bool,
+    /// Flip one byte when this block address is written (tests verify-after-write).
+    pub corrupt_write_block: Option<u16>,
+    /// Number of times flash mode (`01 20`) was requested.
+    pub flash_mode_requests: usize,
+    /// Number of key frames (`05 65` / `01 FF` with a key) received.
+    pub key_frames_received: usize,
+    /// Block addresses erased, in order.
+    pub erased: Vec<u16>,
 }
 
 impl M3cSimulator {
     pub fn new(seed_bin: Option<Vec<u8>>) -> Self {
-        let mut flash = match seed_bin {
+        let flash = match seed_bin {
             Some(b) if b.len() == M3C_FLASH_SIZE => b,
-            _ => {
-                // Fallback synthetic 256 KB buffer with valid VIN at 0x3A01C
-                let mut f = vec![0xFFu8; M3C_FLASH_SIZE];
-                let vin = b"VBK0000000M000001";
-                f[0x3A01C..0x3A01C + 17].copy_from_slice(vin);
-                f[0xAE19] = 85 + 40;
-                f[0xAE1A] = 90 + 40;
-                f[0xAE1B] = 90 + 40;
-                f
-            }
+            // Synthetic image: VIN, one CRC descriptor and a seed/key pair
+            _ => synthetic_image(),
         };
+        let (seed, key) = extract_bin_seed_key(&flash)
+            .unwrap_or((SAMPLE_SEED, compute_key_from_seed(SAMPLE_SEED)));
         let vin = extract_bin_vin(&flash).unwrap_or_else(|| "VBK0000000M000001".to_string());
         let cal_id = if flash[0x68F0..0x68FE].iter().all(|&b| b.is_ascii_graphic()) {
             String::from_utf8_lossy(&flash[0x68F0..0x68FE]).into_owned()
         } else {
             "KM557EU2125101".to_string()
         };
-        let _ = &mut flash;
 
         Self {
             flash,
@@ -69,7 +78,20 @@ impl M3cSimulator {
             write_buf_pos: 0,
             last_bcast: Instant::now(),
             start_time: Instant::now(),
+            seed,
+            key,
+            vbatt_mv: 13_400,
+            pretend_real: false,
+            corrupt_write_block: None,
+            flash_mode_requests: 0,
+            key_frames_received: 0,
+            erased: Vec::new(),
         }
+    }
+
+    /// Current simulated flash contents.
+    pub fn flash(&self) -> &[u8] {
+        &self.flash
     }
 
     fn push_resp(&mut self, data: [u8; 8]) {
@@ -179,7 +201,7 @@ impl M3cSimulator {
             if let Some(off) = addr_to_bin_offset(addr) {
                 blk.copy_from_slice(&self.flash[off..off + 256]);
             }
-            for chunk in blk.chunks_exact(8) {
+            for chunk in blk.as_chunks::<8>().0 {
                 let mut f = [0u8; 8];
                 f.copy_from_slice(chunk);
                 self.push_resp(f);
@@ -193,6 +215,7 @@ impl M3cSimulator {
                 let end = (off + 1024).min(self.flash.len());
                 self.flash[off..end].fill(0xFF);
             }
+            self.erased.push(addr);
             self.push_resp([0x45, 0x00, 0, 0, 0, 0, 0, 0]);
             return;
         }
@@ -205,6 +228,9 @@ impl M3cSimulator {
             let addr = u16::from_be_bytes([d[2], d[3]]);
             if let Some(off) = addr_to_bin_offset(addr) {
                 self.flash[off..off + 256].copy_from_slice(&self.write_buf);
+                if self.corrupt_write_block == Some(addr) {
+                    self.flash[off] ^= 0x5A;
+                }
             }
             self.push_resp([0x57, 0x00, 0, 0, 0, 0, 0, 0]);
             return;
@@ -219,6 +245,7 @@ impl M3cSimulator {
             return;
         }
         if d[0] == 0x01 && d[1] == 0x20 {
+            self.flash_mode_requests += 1;
             self.in_flash_mode = true;
             self.push_resp([0x01, 0x60, 0, 0, 0, 0, 0, 0]);
             return;
@@ -228,26 +255,33 @@ impl M3cSimulator {
             return;
         }
         if d[0] == 0x01 && d[1] == 0x54 {
-            let seed = [0x11, 0x22, 0x33, 0x44];
+            let seed = self.seed;
             self.push_resp([0x05, 0xA0, seed[0], seed[1], seed[2], seed[3], 0, 0]);
             return;
         }
         if d[0] == 0x05 && d[1] == 0x65 {
-            let expected = compute_key_from_seed([0x11, 0x22, 0x33, 0x44]);
-            if d[2..6] == expected {
+            self.key_frames_received += 1;
+            if d[2..6] == self.key {
                 self.push_resp([0x01, 0xA0, 0, 0, 0, 0, 0, 0]);
             } else {
                 self.push_resp([0x01, 0x7F, 0, 0, 0, 0, 0, 0]);
             }
             return;
         }
+        // Seed 2: the uploaded RAM driver sends the stored seed (0xFE58) and
+        // compares the reply with the stored key (0xFE5C), see blocks.rs BLK_33/34.
         if d[0] == 0x01 && d[1] == 0x79 {
-            let seed = [0xAA, 0xBB, 0xCC, 0xDD];
+            let seed = self.seed;
             self.push_resp([0x01, 0xFF, seed[0], seed[1], seed[2], seed[3], 0, 0]);
             return;
         }
         if d[0] == 0x01 && d[1] == 0xFF {
-            self.push_resp([0x01, 0xA0, 0, 0, 0, 0, 0, 0]);
+            self.key_frames_received += 1;
+            if d[2..6] == self.key {
+                self.push_resp([0x01, 0xA0, 0, 0, 0, 0, 0, 0]);
+            } else {
+                self.push_resp([0x01, 0x7F, 0, 0, 0, 0, 0, 0]);
+            }
             return;
         }
 
@@ -368,7 +402,11 @@ impl CanTransport for M3cSimulator {
     }
 
     fn read_vbatt_mv(&mut self) -> Option<u32> {
-        Some(13_400)
+        Some(self.vbatt_mv)
+    }
+
+    fn is_simulator(&self) -> bool {
+        !self.pretend_real
     }
 
     fn device_version(&mut self) -> Option<String> {
@@ -379,8 +417,32 @@ impl CanTransport for M3cSimulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use m3c_core::checksum::verify_checksums;
     use m3c_core::diagnostics::{clear_dtcs, read_dtcs, run_service_action, ServiceAction};
-    use m3c_core::flasher::M3cFlasher;
+    use m3c_core::flasher::{M3cFlasher, WriteOptions};
+    use m3c_core::M3cError;
+
+    /// A flasher holding the synthetic image's seed/key, like after "Open .bin".
+    fn keyed_flasher() -> M3cFlasher {
+        let mut f = M3cFlasher::new();
+        let (s, k) = extract_bin_seed_key(&synthetic_image()).unwrap();
+        f.known_keys.insert(s, k);
+        f
+    }
+
+    fn connected() -> (M3cSimulator, M3cFlasher) {
+        let mut sim = M3cSimulator::new(None);
+        let mut f = keyed_flasher();
+        f.connect(&mut sim, |_| {}).unwrap();
+        (sim, f)
+    }
+
+    /// Synthetic image with a calibration-area change (Section 1 only).
+    fn tuned_image() -> Vec<u8> {
+        let mut img = synthetic_image();
+        img[0x0042] ^= 0xFF; // covered by the CRC descriptor
+        img
+    }
 
     #[test]
     fn simulator_end_to_end_diag_and_read_write() {
@@ -403,14 +465,150 @@ mod tests {
 
         // 2. Full CONNECT -> READ -> compare against original bin
         let mut flasher = M3cFlasher::new();
+        if let Some((s, k)) = extract_bin_seed_key(sim.flash()) {
+            flasher.known_keys.insert(s, k);
+        }
         flasher.connect(&mut sim, |_| {}).unwrap();
         assert!(flasher.connected);
 
         let read_res = flasher.read_full_flash(&mut sim, |_| {}).unwrap();
         assert_eq!(read_res.blocks_ok, 1024);
         assert!(read_res.blocks_failed.is_empty());
-        if let Some(orig) = bin {
-            assert_eq!(read_res.data, orig);
+        match bin {
+            Some(orig) => assert_eq!(read_res.data, orig),
+            None => assert_eq!(read_res.data, synthetic_image()),
         }
+    }
+
+    #[test]
+    fn real_ecu_without_key_is_never_put_in_flash_mode() {
+        let mut sim = M3cSimulator::new(None);
+        sim.pretend_real = true;
+        let mut f = M3cFlasher::new();
+        let err = f.connect(&mut sim, |_| {}).unwrap_err();
+        assert!(matches!(err, M3cError::Locked(_)), "{err}");
+        assert_eq!(sim.flash_mode_requests, 0);
+        assert_eq!(sim.key_frames_received, 0);
+        assert!(!f.connected);
+    }
+
+    #[test]
+    fn real_ecu_with_unknown_seed_gets_no_formula_key() {
+        let mut sim = M3cSimulator::new(None);
+        sim.pretend_real = true;
+        let mut f = M3cFlasher::new();
+        // A key for some other ECU only
+        f.known_keys.insert([9, 9, 9, 9], [1, 2, 3, 4]);
+        let err = f.connect(&mut sim, |_| {}).unwrap_err();
+        assert!(matches!(err, M3cError::Locked(_)), "{err}");
+        assert_eq!(sim.key_frames_received, 0);
+    }
+
+    #[test]
+    fn wrong_manual_key_is_rejected() {
+        let mut sim = M3cSimulator::new(None);
+        let mut f = M3cFlasher::new();
+        f.manual_key = Some([0xDE, 0xAD, 0xBE, 0xEF]);
+        let err = f.connect(&mut sim, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("Seed1 key rejected"), "{err}");
+        assert!(!err.to_string().contains("DE AD BE EF"), "key leaked: {err}");
+        assert!(!f.connected);
+    }
+
+    #[test]
+    fn write_skips_unchanged_boot_section_and_verifies() {
+        let (mut sim, mut f) = connected();
+        let img = tuned_image();
+        let res = f
+            .write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap();
+        assert!(!res.boot_section_written);
+        assert_eq!(res.blocks_written, 512);
+        assert!(sim.erased.iter().all(|&a| (0x7800..=0x79FF).contains(&a)));
+        assert!(res.checksum_fixed);
+
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
+        assert!(rep.ok(), "{rep:?}");
+        assert!(verify_checksums(sim.flash()).unwrap().all_valid);
+    }
+
+    /// The flasher writes the CRC-repaired copy; build the same expectation.
+    fn sim_expected(img: &[u8]) -> Vec<u8> {
+        let mut v = img.to_vec();
+        m3c_core::checksum::fix_checksums(&mut v).unwrap();
+        v
+    }
+
+    #[test]
+    fn write_refuses_changed_boot_section_unless_opted_in() {
+        let (mut sim, mut f) = connected();
+        let mut img = tuned_image();
+        img[0x3A000] ^= 0xFF; // Section 2
+        let err = f
+            .write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("Section 2"), "{err}");
+        assert!(sim.erased.is_empty(), "nothing may be erased");
+
+        let opts = WriteOptions {
+            include_boot_section: true,
+            ..WriteOptions::default()
+        };
+        let res = f.write_full_flash(&mut sim, &img, &opts, |_| {}).unwrap();
+        assert!(res.boot_section_written);
+        assert_eq!(res.blocks_written, 1024);
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
+        assert!(rep.ok(), "{rep:?}");
+    }
+
+    #[test]
+    fn verify_detects_a_corrupted_block() {
+        let (mut sim, mut f) = connected();
+        sim.corrupt_write_block = Some(0x7801);
+        let img = tuned_image();
+        f.write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap();
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
+        assert_eq!(rep.mismatched_blocks, vec![0x7801]);
+        assert!(!rep.ok());
+    }
+
+    #[test]
+    fn low_voltage_blocks_write_before_erase() {
+        let (mut sim, mut f) = connected();
+        sim.vbatt_mv = 11_200;
+        let err = f
+            .write_full_flash(&mut sim, &tuned_image(), &WriteOptions::default(), |_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("11.20 V"), "{err}");
+        assert!(sim.erased.is_empty());
+    }
+
+    #[test]
+    fn wrong_vin_blocks_write_before_erase() {
+        let (mut sim, mut f) = connected();
+        let mut img = tuned_image();
+        img[0x3A01C] = b'X';
+        let err = f
+            .write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap_err();
+        assert!(matches!(err, M3cError::VinMismatch { .. }), "{err}");
+        assert!(sim.erased.is_empty());
+    }
+
+    #[test]
+    fn second_write_in_same_session_reauthenticates() {
+        let (mut sim, mut f) = connected();
+        let img = tuned_image();
+        f.write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap();
+        let mut img2 = img.clone();
+        img2[0x0050] ^= 0x0F;
+        let keys_before = sim.key_frames_received;
+        f.write_full_flash(&mut sim, &img2, &WriteOptions::default(), |_| {})
+            .unwrap();
+        assert!(sim.key_frames_received > keys_before, "expected a fresh unlock");
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img2), |_| {}).unwrap();
+        assert!(rep.ok(), "{rep:?}");
     }
 }
