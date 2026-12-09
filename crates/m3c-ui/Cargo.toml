@@ -1,0 +1,20 @@
+[package]
+name = "m3c-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "OpenM3C"
+path = "src/bin/openm3c.rs"
+
+[dependencies]
+m3c-core = { path = "../m3c-core" }
+m3c-transport = { path = "../m3c-transport" }
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+log.workspace = true
