@@ -1,0 +1,12 @@
+/target/
+*.exe
+*.pdb
+*.bin
+*.MPC
+*.EPR
+*_keys.json
+*_settings.json
+logs/
+*.log
+.DS_Store
+Thumbs.db

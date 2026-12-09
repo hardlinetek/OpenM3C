@@ -1,0 +1,2688 @@
+//! `OpenM3C` — Continental M3C CAN Flasher for Tactrix OpenPort 2.0
+//! (Windows 32-bit J2534 & Linux Serial / SocketCAN).
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+use eframe::egui::{
+    self, Align, Color32, ColorImage, Layout, Margin, RichText, Rounding, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+use m3c_core::checksum::{fix_checksums, verify_checksums};
+use m3c_core::diagnostics::{clear_dtcs, read_dtcs};
+use m3c_core::extract_bin_vin;
+use m3c_core::flasher::{
+    extract_bin_seed_key, format_bytes4, parse_bytes4, FlashProgress, M3cFlasher,
+};
+use m3c_core::{CanTransport, M3C_FLASH_SIZE};
+use m3c_transport::{list_serial_ports, open_transport, BackendKind};
+use serde::{Deserialize, Serialize};
+
+const ICON_PNG: &[u8] = include_bytes!("../../assets/openm3c_icon.png");
+const WORDMARK_PNG: &[u8] = include_bytes!("../../assets/openm3c_wordmark.png");
+const APP_VERSION: &str = "1.2.0";
+
+fn app_base_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn settings_path() -> PathBuf {
+    app_base_dir().join("openm3c_settings.json")
+}
+
+fn keys_path() -> PathBuf {
+    app_base_dir().join("openm3c_keys.json")
+}
+
+fn logs_dir() -> PathBuf {
+    app_base_dir().join("logs")
+}
+
+fn open_folder_in_os(dir: &PathBuf) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn total_ram_mb() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    if ok != 0 {
+        Some(st.ull_total_phys / (1024 * 1024))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn total_ram_mb() -> Option<u64> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn total_ram_mb() -> Option<u64> {
+    None
+}
+
+fn host_cpu_label() -> String {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER") {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return format!("{} ({} logical cores)", trimmed, cores);
+        }
+    }
+    format!("{} ({} logical cores)", std::env::consts::ARCH, cores)
+}
+
+fn load_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let (rgba, width, height) = load_png_rgba(ICON_PNG)?;
+    let side = width.max(height);
+    let mut square = vec![255u8; (side * side * 4) as usize];
+    let ox = (side - width) / 2;
+    let oy = (side - height) / 2;
+    for y in 0..height {
+        for x in 0..width {
+            let src = ((y * width + x) * 4) as usize;
+            let dst = (((y + oy) * side + (x + ox)) * 4) as usize;
+            let a = rgba[src + 3] as u16;
+            square[dst] = ((rgba[src] as u16 * a + 255 * (255 - a)) / 255) as u8;
+            square[dst + 1] = ((rgba[src + 1] as u16 * a + 255 * (255 - a)) / 255) as u8;
+            square[dst + 2] = ((rgba[src + 2] as u16 * a + 255 * (255 - a)) / 255) as u8;
+            square[dst + 3] = 255;
+        }
+    }
+    Some(egui::IconData {
+        rgba: square,
+        width: side,
+        height: side,
+    })
+}
+
+fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(format!("OpenM3C {} — Continental M3C CAN Flasher", APP_VERSION))
+        .with_inner_size([800.0, 610.0])
+        .with_min_inner_size([740.0, 520.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OpenM3C",
+        options,
+        Box::new(|cc| Ok(Box::new(OpenM3cApp::new(cc)))),
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppSettings {
+    device_configured: bool,
+    backend_idx: usize,
+    serial_port: String,
+    socketcan_iface: String,
+    add_vin_to_filename: bool,
+    add_datetime_to_filename: bool,
+    selected_ecu_idx: usize,
+}
+
+impl AppSettings {
+    fn default_with_port(default_port: String) -> Self {
+        Self {
+            device_configured: false,
+            backend_idx: 0,
+            serial_port: default_port,
+            socketcan_iface: "can0".into(),
+            add_vin_to_filename: true,
+            add_datetime_to_filename: true,
+            selected_ecu_idx: 0,
+        }
+    }
+
+    fn load_or_default(default_port: String) -> (Self, bool) {
+        let p = settings_path();
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+                return (cfg, true);
+            }
+        }
+        (Self::default_with_port(default_port), false)
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        std::fs::write(settings_path(), json)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredKeyEntry {
+    seed: String,
+    key: String,
+    vin: String,
+    source: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct KeyStore {
+    active_key: String,
+    entries: Vec<StoredKeyEntry>,
+}
+
+impl KeyStore {
+    fn load_or_default() -> Self {
+        let p = keys_path();
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(ks) = serde_json::from_str::<Self>(&text) {
+                return ks;
+            }
+        }
+        Self::default()
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        std::fs::write(keys_path(), json)
+    }
+
+    fn to_seed_map(&self) -> HashMap<[u8; 4], [u8; 4]> {
+        let mut map = HashMap::new();
+        for e in &self.entries {
+            if let (Some(s), Some(k)) = (parse_bytes4(&e.seed), parse_bytes4(&e.key)) {
+                map.insert(s, k);
+            }
+        }
+        map
+    }
+
+    fn upsert(&mut self, seed: Option<[u8; 4]>, key: [u8; 4], vin: &str, source: &str) {
+        let key_str = format_bytes4(key);
+        self.active_key = key_str.clone();
+        if let Some(s) = seed {
+            let seed_str = format_bytes4(s);
+            if let Some(existing) = self
+                .entries
+                .iter_mut()
+                .find(|e| parse_bytes4(&e.seed) == Some(s))
+            {
+                existing.key = key_str;
+                if !vin.is_empty() && vin != "NOT FOUND" {
+                    existing.vin = vin.to_string();
+                }
+                existing.source = source.to_string();
+            } else {
+                self.entries.push(StoredKeyEntry {
+                    seed: seed_str,
+                    key: key_str,
+                    vin: vin.to_string(),
+                    source: source.to_string(),
+                });
+            }
+        }
+    }
+
+    fn has_saved_pair(&self, seed: Option<[u8; 4]>, key: [u8; 4]) -> bool {
+        if let Some(s) = seed {
+            self.entries
+                .iter()
+                .any(|e| parse_bytes4(&e.seed) == Some(s) && parse_bytes4(&e.key) == Some(key))
+        } else {
+            parse_bytes4(&self.active_key) == Some(key)
+        }
+    }
+}
+
+struct OpenedBin {
+    filename: String,
+    data: Vec<u8>,
+    vin: String,
+    cal_id: String,
+    seed: Option<[u8; 4]>,
+    key: Option<[u8; 4]>,
+    bin_unsaved: bool,
+}
+
+fn extract_bin_cal_id(bytes: &[u8]) -> String {
+    if bytes.len() >= 0x68FE && bytes[0x68F0..0x68FE].iter().all(|&b| b.is_ascii_graphic()) {
+        String::from_utf8_lossy(&bytes[0x68F0..0x68FE]).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EcuFamily {
+    fid: u16,
+    module_group: &'static str,
+    name: &'static str,
+    can_read: bool,
+    can_vr: bool,
+    can_write: bool,
+    can_cs: bool,
+    enabled: bool,
+}
+
+const ECU_FAMILIES: &[EcuFamily] = &[
+    EcuFamily {
+        fid: 101,
+        module_group: "Continental M3C CAN (KTM Group TPI)",
+        name: "KTM / Husqvarna / GasGas 250/300 TPI — Continental M3C (256 KB) CAN",
+        can_read: true,
+        can_vr: false,
+        can_write: true,
+        can_cs: true,
+        enabled: true,
+    },
+    EcuFamily {
+        fid: 102,
+        module_group: "Continental M3C CAN (KTM Group TPI)",
+        name: "KTM / Husqvarna 150 TPI — Continental M3C (256 KB) CAN",
+        can_read: true,
+        can_vr: false,
+        can_write: true,
+        can_cs: true,
+        enabled: true,
+    },
+    EcuFamily {
+        fid: 201,
+        module_group: "Continental M4C CAN (KTM Group 2024+ TBI — Coming Soon)",
+        name: "KTM / Husqvarna / GasGas 125/250/300 TBI — Continental M4C (MPC + EEPROM)",
+        can_read: true,
+        can_vr: false,
+        can_write: true,
+        can_cs: true,
+        enabled: false,
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct MotoVehicle {
+    brand: &'static str,
+    model: &'static str,
+    engine: &'static str,
+    years: &'static str,
+    ecu_idx: usize,
+}
+
+const MOTO_VEHICLES: &[MotoVehicle] = &[
+    MotoVehicle { brand: "KTM", model: "300 XC-W / EXC TPI", engine: "293cc 2T TPI", years: "2018–2023", ecu_idx: 0 },
+    MotoVehicle { brand: "KTM", model: "250 XC-W / EXC TPI", engine: "249cc 2T TPI", years: "2018–2023", ecu_idx: 0 },
+    MotoVehicle { brand: "KTM", model: "300 XC / 250 XC TPI", engine: "249/293cc 2T TPI", years: "2020–2022", ecu_idx: 0 },
+    MotoVehicle { brand: "KTM", model: "150 XC-W / EXC TPI", engine: "144cc 2T TPI", years: "2020–2023", ecu_idx: 1 },
+    MotoVehicle { brand: "KTM", model: "250/300 XC / XC-W TBI", engine: "249/293cc 2T TBI", years: "2023–2025", ecu_idx: 2 },
+    MotoVehicle { brand: "Husqvarna", model: "TE 300i / TE 250i", engine: "249/293cc 2T TPI", years: "2018–2023", ecu_idx: 0 },
+    MotoVehicle { brand: "Husqvarna", model: "TX 300i", engine: "293cc 2T TPI", years: "2020–2022", ecu_idx: 0 },
+    MotoVehicle { brand: "Husqvarna", model: "TE 150i", engine: "144cc 2T TPI", years: "2020–2023", ecu_idx: 1 },
+    MotoVehicle { brand: "Husqvarna", model: "TE / TX 250/300 TBI", engine: "249/293cc 2T TBI", years: "2023–2025", ecu_idx: 2 },
+    MotoVehicle { brand: "GasGas", model: "EC 300 / EC 250 TPI", engine: "249/293cc 2T TPI", years: "2021–2023", ecu_idx: 0 },
+    MotoVehicle { brand: "GasGas", model: "EX 300 TPI", engine: "293cc 2T TPI", years: "2021–2023", ecu_idx: 0 },
+    MotoVehicle { brand: "GasGas", model: "EC / EX 250/300 TBI", engine: "249/293cc 2T TBI", years: "2024–2025", ecu_idx: 2 },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLevel {
+    Info,
+    Highlight,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct LogLine {
+    text: String,
+    level: LogLevel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerTab {
+    EcuFid,
+    MotoExtreme,
+}
+
+enum Cmd {
+    SyncKeys {
+        known_keys: HashMap<[u8; 4], [u8; 4]>,
+        manual_key: Option<[u8; 4]>,
+    },
+    Identify(BackendKind),
+    ReadFlash(BackendKind),
+    WriteFlash {
+        backend: BackendKind,
+        image: Vec<u8>,
+    },
+    ReadDtc(BackendKind),
+    ClearDtc(BackendKind),
+    ReleaseSession,
+    Shutdown,
+}
+
+enum Evt {
+    Log(LogLevel, String),
+    ErrorPopup {
+        title: String,
+        message: String,
+    },
+    Progress(f32),
+    Vbatt(Option<f32>),
+    FlashActive(bool),
+    Busy(bool),
+    UnlockedKey {
+        seed: [u8; 4],
+        key: [u8; 4],
+        vin: String,
+    },
+    ReadFinished {
+        data: Vec<u8>,
+        cal_id: String,
+        vin: String,
+    },
+}
+
+struct PendingWrite {
+    path_label: String,
+    image: Vec<u8>,
+    file_vin: String,
+    crc_status: String,
+    confirmed: bool,
+}
+
+/// Wraps a transport and writes every 0x7E0/0x7E8 frame to the session log.
+/// Used only for CONNECT (a few hundred frames), not for the 1024-block
+/// read/write, so the seed/key and RAM-driver handshake can be diagnosed.
+struct TraceTransport<'a> {
+    inner: &'a mut dyn CanTransport,
+    etx: Sender<Evt>,
+    ctx: egui::Context,
+}
+
+impl TraceTransport<'_> {
+    fn trace(&self, dir: &str, f: &m3c_core::CanFrame) {
+        let bytes: Vec<String> = f.data[..(f.dlc as usize).min(8)]
+            .iter()
+            .map(|b| format!("{:02X}", b))
+            .collect();
+        let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+        let _ = self.etx.send(Evt::Log(
+            LogLevel::Info,
+            format!("[{}]:   {} {:03X}: {}", ts, dir, f.id, bytes.join(" ")),
+        ));
+        self.ctx.request_repaint();
+    }
+}
+
+impl CanTransport for TraceTransport<'_> {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+    fn send_frame(&mut self, frame: &m3c_core::CanFrame) -> m3c_core::Result<()> {
+        let r = self.inner.send_frame(frame);
+        self.trace(if r.is_ok() { "TX" } else { "TX-FAIL" }, frame);
+        r
+    }
+    fn recv_frame(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> m3c_core::Result<Option<m3c_core::CanFrame>> {
+        let r = self.inner.recv_frame(timeout)?;
+        if let Some(ref f) = r {
+            if f.id == m3c_core::CAN_ID_ECU_RESP {
+                self.trace("RX", f);
+            }
+        }
+        Ok(r)
+    }
+    fn clear_rx(&mut self) -> m3c_core::Result<()> {
+        self.inner.clear_rx()
+    }
+    fn read_vbatt_mv(&mut self) -> Option<u32> {
+        self.inner.read_vbatt_mv()
+    }
+    fn device_version(&mut self) -> Option<String> {
+        self.inner.device_version()
+    }
+}
+
+/// CONNECT with raw CAN tracing; progress is scaled into `0..progress_span`.
+fn connect_traced(
+    flasher: &mut M3cFlasher,
+    t: &mut dyn CanTransport,
+    etx: &Sender<Evt>,
+    ctx: &egui::Context,
+    progress_span: f32,
+) -> m3c_core::Result<m3c_core::flasher::EcuInfo> {
+    let mut traced = TraceTransport {
+        inner: t,
+        etx: etx.clone(),
+        ctx: ctx.clone(),
+    };
+    let etx_p = etx.clone();
+    let ctx_p = ctx.clone();
+    flasher.connect(&mut traced, move |p: FlashProgress| {
+        let _ = etx_p.send(Evt::Progress(p.fraction() * progress_span));
+        ctx_p.request_repaint();
+    })
+}
+
+fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
+    let (tx, rx) = mpsc::channel::<Cmd>();
+    let (etx, erx) = mpsc::channel::<Evt>();
+
+    thread::spawn(move || {
+        let mut transport: Option<Box<dyn CanTransport>> = None;
+        let mut active_backend: Option<BackendKind> = None;
+        let mut flasher = M3cFlasher::new();
+
+        let send_evt = |etx: &Sender<Evt>, ctx: &egui::Context, ev: Evt| {
+            let _ = etx.send(ev);
+            ctx.request_repaint();
+        };
+
+        let log = |etx: &Sender<Evt>, ctx: &egui::Context, level: LogLevel, msg: &str| {
+            let ts = chrono::Local::now().format("%H:%M:%S");
+            send_evt(etx, ctx, Evt::Log(level, format!("[{}]: {}", ts, msg)));
+        };
+
+        let ensure_open = |transport: &mut Option<Box<dyn CanTransport>>,
+                           active_backend: &mut Option<BackendKind>,
+                           flasher: &mut M3cFlasher,
+                           want: &BackendKind,
+                           etx: &Sender<Evt>,
+                           ctx: &egui::Context|
+         -> bool {
+            if transport.is_some() && active_backend.as_ref() == Some(want) {
+                if let Some(ref mut t) = transport {
+                    send_evt(etx, ctx, Evt::Vbatt(t.read_vbatt_mv().map(|m| m as f32 / 1000.0)));
+                }
+                return true;
+            }
+            *transport = None;
+            flasher.release();
+            send_evt(etx, ctx, Evt::FlashActive(false));
+
+            let sim_bin = if matches!(want, BackendKind::Simulator) {
+                [
+                    "KM557EU2125101.bin",
+                    r"..\KM557EU2125101.bin",
+                ]
+                .iter()
+                .find_map(|p| std::fs::read(p).ok().filter(|b| b.len() == M3C_FLASH_SIZE))
+            } else {
+                None
+            };
+
+            log(etx, ctx, LogLevel::Info, &format!("Opening {}...", want.display_name()));
+            match open_transport(want, sim_bin) {
+                Ok(mut t) => {
+                    if let Some(ver) = t.device_version() {
+                        log(etx, ctx, LogLevel::Info, &format!("Adapter version: {}", ver));
+                    }
+                    let vb = t.read_vbatt_mv().map(|m| m as f32 / 1000.0);
+                    send_evt(etx, ctx, Evt::Vbatt(vb));
+                    if let Some(v) = vb {
+                        log(etx, ctx, LogLevel::Info, &format!("Battery voltage: {:.2} V", v));
+                    }
+                    *transport = Some(t);
+                    *active_backend = Some(want.clone());
+                    true
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    log(etx, ctx, LogLevel::Error, &format!("Device open failed: {}", msg));
+                    send_evt(
+                        etx,
+                        ctx,
+                        Evt::ErrorPopup {
+                            title: "Device Not Detected".into(),
+                            message: msg,
+                        },
+                    );
+                    false
+                }
+            }
+        };
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                Cmd::Shutdown => break,
+                Cmd::SyncKeys {
+                    known_keys,
+                    manual_key,
+                } => {
+                    flasher.known_keys = known_keys;
+                    flasher.manual_key = manual_key;
+                }
+                Cmd::ReleaseSession => {
+                    flasher.release();
+                    transport = None;
+                    active_backend = None;
+                    send_evt(&etx, &ctx, Evt::FlashActive(false));
+                    send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    log(
+                        &etx,
+                        &ctx,
+                        LogLevel::Highlight,
+                        "ECU session released. Cycle ignition OFF for 5 seconds, then ON.",
+                    );
+                }
+                Cmd::Identify(backend) => {
+                    send_evt(&etx, &ctx, Evt::Busy(true));
+                    send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    if flasher.connected {
+                        let info = &flasher.ecu_info;
+                        log(&etx, &ctx, LogLevel::Highlight, "ECU Identification (cached from flash session):");
+                        log(&etx, &ctx, LogLevel::Info, &format!("  VIN:         {}", info.vin));
+                        log(&etx, &ctx, LogLevel::Info, &format!("  Calibration: {}", info.cal_id));
+                        log(&etx, &ctx, LogLevel::Info, &format!("  Flash Date:  {}", info.date));
+                        log(&etx, &ctx, LogLevel::Info, &format!("  Part / Boot: {}", info.version));
+                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                        log(&etx, &ctx, LogLevel::Highlight, "Identifying ECU (KWP 0x1A)...");
+                        if let Some(ref mut t) = transport {
+                            match M3cFlasher::read_info_only(t.as_mut()) {
+                                Ok(info) => {
+                                    log(&etx, &ctx, LogLevel::Success, "Identification OK!");
+                                    log(&etx, &ctx, LogLevel::Info, &format!("  VIN:         {}", info.vin));
+                                    log(&etx, &ctx, LogLevel::Info, &format!("  Calibration: {}", info.cal_id));
+                                    log(&etx, &ctx, LogLevel::Info, &format!("  Flash Date:  {}", info.date));
+                                    log(&etx, &ctx, LogLevel::Info, &format!("  Part / Boot: {}", info.version));
+                                    send_evt(&etx, &ctx, Evt::Progress(1.0));
+                                }
+                                Err(e) => {
+                                    let msg = format!("Identify failed: {}", e);
+                                    log(&etx, &ctx, LogLevel::Error, &msg);
+                                    send_evt(
+                                        &etx,
+                                        &ctx,
+                                        Evt::ErrorPopup {
+                                            title: "Identify Failed".into(),
+                                            message: msg,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    send_evt(&etx, &ctx, Evt::Busy(false));
+                }
+                Cmd::ReadFlash(backend) => {
+                    send_evt(&etx, &ctx, Evt::Busy(true));
+                    send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                        if let Some(ref mut t) = transport {
+                            let mut ok = true;
+                            if !flasher.connected {
+                                log(&etx, &ctx, LogLevel::Highlight, "Connecting & unlocking ECU (NB1 security + RAM driver)...");
+                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.15) {
+                                    Ok(info) => {
+                                        send_evt(&etx, &ctx, Evt::FlashActive(true));
+                                        if let (Some(seed), Some(key)) =
+                                            (flasher.last_seed, flasher.last_key)
+                                        {
+                                            send_evt(
+                                                &etx,
+                                                &ctx,
+                                                Evt::UnlockedKey {
+                                                    seed,
+                                                    key,
+                                                    vin: info.vin.clone(),
+                                                },
+                                            );
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Success,
+                                                &format!(
+                                                    "Unlocked ECU: {} (VIN: {}) | Seed: {} | Key: {}",
+                                                    info.cal_id,
+                                                    info.vin,
+                                                    format_bytes4(seed),
+                                                    format_bytes4(key)
+                                                ),
+                                            );
+                                        } else {
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Success,
+                                                &format!(
+                                                    "Unlocked ECU: {} (VIN: {})",
+                                                    info.cal_id, info.vin
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Connect failed: {}", e);
+                                        log(&etx, &ctx, LogLevel::Error, &msg);
+                                        send_evt(
+                                            &etx,
+                                            &ctx,
+                                            Evt::ErrorPopup {
+                                                title: "ECU Connect Failed".into(),
+                                                message: msg,
+                                            },
+                                        );
+                                        ok = false;
+                                    }
+                                }
+                            }
+                            if ok {
+                                log(&etx, &ctx, LogLevel::Highlight, "Reading 256 KB P-Flash (1024 blocks)...");
+                                let etx_p = etx.clone();
+                                let ctx_p = ctx.clone();
+                                match flasher.read_full_flash(t.as_mut(), move |p: FlashProgress| {
+                                    let _ = etx_p.send(Evt::Progress(0.15 + p.fraction() * 0.85));
+                                    ctx_p.request_repaint();
+                                }) {
+                                    Ok(res) => {
+                                        let crc_txt = match &res.checksum {
+                                            Some(r) if r.all_valid => {
+                                                format!("CRC-16/MODBUS OK ({} headers)", r.blocks.len())
+                                            }
+                                            Some(r) => format!("CRC-16 MISMATCH ({} headers)", r.blocks.len()),
+                                            None => "CRC-16 headers not detected".into(),
+                                        };
+                                        if res.blocks_failed.is_empty() {
+                                            send_evt(&etx, &ctx, Evt::Progress(1.0));
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Success,
+                                                &format!("Read complete! 1024/1024 blocks OK | {}", crc_txt),
+                                            );
+                                            send_evt(
+                                                &etx,
+                                                &ctx,
+                                                Evt::ReadFinished {
+                                                    data: res.data,
+                                                    cal_id: flasher.ecu_info.cal_id.clone(),
+                                                    vin: flasher.ecu_info.vin.clone(),
+                                                },
+                                            );
+                                        } else {
+                                            let msg = format!(
+                                                "Incomplete read: {} failed block(s). File NOT saved.",
+                                                res.blocks_failed.len()
+                                            );
+                                            log(&etx, &ctx, LogLevel::Error, &msg);
+                                            send_evt(
+                                                &etx,
+                                                &ctx,
+                                                Evt::ErrorPopup {
+                                                    title: "Read Incomplete".into(),
+                                                    message: msg,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Read failed: {}", e);
+                                        log(&etx, &ctx, LogLevel::Error, &msg);
+                                        send_evt(
+                                            &etx,
+                                            &ctx,
+                                            Evt::ErrorPopup {
+                                                title: "Read Failed".into(),
+                                                message: msg,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    send_evt(&etx, &ctx, Evt::Busy(false));
+                }
+                Cmd::WriteFlash { backend, image } => {
+                    send_evt(&etx, &ctx, Evt::Busy(true));
+                    send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                        if let Some(ref mut t) = transport {
+                            let mut ok = true;
+                            if !flasher.connected {
+                                log(&etx, &ctx, LogLevel::Highlight, "Connecting & unlocking ECU (NB1 security + RAM driver)...");
+                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.10) {
+                                    Ok(info) => {
+                                        send_evt(&etx, &ctx, Evt::FlashActive(true));
+                                        if let (Some(seed), Some(key)) =
+                                            (flasher.last_seed, flasher.last_key)
+                                        {
+                                            send_evt(
+                                                &etx,
+                                                &ctx,
+                                                Evt::UnlockedKey {
+                                                    seed,
+                                                    key,
+                                                    vin: info.vin.clone(),
+                                                },
+                                            );
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Success,
+                                                &format!(
+                                                    "Unlocked ECU: {} (VIN: {}) | Seed: {} | Key: {}",
+                                                    info.cal_id,
+                                                    info.vin,
+                                                    format_bytes4(seed),
+                                                    format_bytes4(key)
+                                                ),
+                                            );
+                                        } else {
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Success,
+                                                &format!(
+                                                    "Unlocked ECU: {} (VIN: {})",
+                                                    info.cal_id, info.vin
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Connect failed: {}", e);
+                                        log(&etx, &ctx, LogLevel::Error, &msg);
+                                        send_evt(
+                                            &etx,
+                                            &ctx,
+                                            Evt::ErrorPopup {
+                                                title: "ECU Connect Failed".into(),
+                                                message: msg,
+                                            },
+                                        );
+                                        ok = false;
+                                    }
+                                }
+                            }
+                            if ok {
+                                log(
+                                    &etx,
+                                    &ctx,
+                                    LogLevel::Highlight,
+                                    "Writing 256 KB flash (Sections 1 & 2) — DO NOT disconnect power!",
+                                );
+                                let etx_p = etx.clone();
+                                let ctx_p = ctx.clone();
+                                match flasher.write_full_flash(t.as_mut(), &image, move |p: FlashProgress| {
+                                    let _ = etx_p.send(Evt::Progress(0.10 + p.fraction() * 0.90));
+                                    ctx_p.request_repaint();
+                                }) {
+                                    Ok(res) => {
+                                        send_evt(&etx, &ctx, Evt::Progress(1.0));
+                                        log(
+                                            &etx,
+                                            &ctx,
+                                            LogLevel::Success,
+                                            &format!(
+                                                "Write complete! {} blocks written | VIN {} | CRC-16 {}",
+                                                res.blocks_written,
+                                                res.vin,
+                                                if res.checksum_fixed { "auto-corrected" } else { "OK" }
+                                            ),
+                                        );
+                                        log(
+                                            &etx,
+                                            &ctx,
+                                            LogLevel::Highlight,
+                                            "Turn ignition OFF for 5 seconds, then back ON.",
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Write failed: {}", e);
+                                        log(&etx, &ctx, LogLevel::Error, &msg);
+                                        send_evt(
+                                            &etx,
+                                            &ctx,
+                                            Evt::ErrorPopup {
+                                                title: "Flash Write Failed".into(),
+                                                message: msg,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    send_evt(&etx, &ctx, Evt::Busy(false));
+                }
+                Cmd::ReadDtc(backend) => {
+                    send_evt(&etx, &ctx, Evt::Busy(true));
+                    if flasher.connected {
+                        let msg = "Diagnostics locked during Flash Mode. Click 'Release ECU' and cycle ignition first.".to_string();
+                        log(&etx, &ctx, LogLevel::Error, &msg);
+                        send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Mode Active".into(), message: msg });
+                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                        log(&etx, &ctx, LogLevel::Highlight, "Reading fault codes (KWP/OBD/UDS)...");
+                        if let Some(ref mut t) = transport {
+                            match read_dtcs(t.as_mut()) {
+                                Ok(list) if list.is_empty() => {
+                                    log(&etx, &ctx, LogLevel::Success, "No fault codes stored.");
+                                }
+                                Ok(list) => {
+                                    log(&etx, &ctx, LogLevel::Error, &format!("Found {} fault code(s):", list.len()));
+                                    for d in list {
+                                        let blink = d
+                                            .blink_code
+                                            .map(|b| format!(" [Blink #{}]", b))
+                                            .unwrap_or_default();
+                                        log(
+                                            &etx,
+                                            &ctx,
+                                            LogLevel::Error,
+                                            &format!("  {}{} — {}", d.pcode, blink, d.description),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = format!("Read DTC failed: {}", e);
+                                    log(&etx, &ctx, LogLevel::Error, &msg);
+                                    send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Read DTC Failed".into(), message: msg });
+                                }
+                            }
+                        }
+                    }
+                    send_evt(&etx, &ctx, Evt::Busy(false));
+                }
+                Cmd::ClearDtc(backend) => {
+                    send_evt(&etx, &ctx, Evt::Busy(true));
+                    if flasher.connected {
+                        let msg = "Diagnostics locked during Flash Mode. Click 'Release ECU' and cycle ignition first.".to_string();
+                        log(&etx, &ctx, LogLevel::Error, &msg);
+                        send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Mode Active".into(), message: msg });
+                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                        log(&etx, &ctx, LogLevel::Highlight, "Clearing fault codes...");
+                        if let Some(ref mut t) = transport {
+                            match clear_dtcs(t.as_mut()) {
+                                Ok(msg) => log(&etx, &ctx, LogLevel::Success, &msg),
+                                Err(e) => {
+                                    let msg = format!("Clear DTC failed: {}", e);
+                                    log(&etx, &ctx, LogLevel::Error, &msg);
+                                    send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Clear DTC Failed".into(), message: msg });
+                                }
+                            }
+                        }
+                    }
+                    send_evt(&etx, &ctx, Evt::Busy(false));
+                }
+            }
+        }
+    });
+
+    (tx, erx)
+}
+
+struct OpenM3cApp {
+    tx: Sender<Cmd>,
+    rx: Receiver<Evt>,
+    icon_tex: Option<(TextureHandle, f32)>,
+    wordmark_tex: Option<(TextureHandle, f32)>,
+
+    settings: AppSettings,
+    draft_settings: AppSettings,
+    key_store: KeyStore,
+    key_input: String,
+    active_seed: Option<[u8; 4]>,
+    active_vin: String,
+    opened_bin: Option<OpenedBin>,
+    session_log_file: Option<File>,
+
+    busy: bool,
+    flash_active: bool,
+    progress: f32,
+    vbatt: Option<f32>,
+
+    logs: Vec<LogLine>,
+    show_first_run_prompt: bool,
+    show_settings: bool,
+    show_help: bool,
+    show_ecu_picker: bool,
+    picker_tab: PickerTab,
+    picker_search: String,
+    picker_group_by_module: bool,
+    picker_temp_ecu_idx: usize,
+    picker_brand: &'static str,
+    picker_model_idx: usize,
+    pending_write: Option<PendingWrite>,
+    error_popup: Option<(String, String)>,
+}
+
+impl OpenM3cApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::light();
+        visuals.panel_fill = Color32::from_rgb(208, 208, 208);
+        visuals.window_fill = Color32::from_rgb(235, 235, 235);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(236, 236, 236);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(236, 236, 236);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(135, 135, 135));
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(225, 238, 250);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(60, 127, 177));
+        visuals.widgets.active.bg_fill = Color32::from_rgb(200, 224, 245);
+        visuals.widgets.inactive.rounding = Rounding::same(2.0);
+        visuals.widgets.hovered.rounding = Rounding::same(2.0);
+        visuals.widgets.active.rounding = Rounding::same(2.0);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let icon_tex = load_png_rgba(ICON_PNG).map(|(rgba, w, h)| {
+            let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let tex = cc
+                .egui_ctx
+                .load_texture("openm3c_icon", color_img, TextureOptions::LINEAR);
+            (tex, w as f32 / h as f32)
+        });
+        let wordmark_tex = load_png_rgba(WORDMARK_PNG).map(|(rgba, w, h)| {
+            let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let tex = cc
+                .egui_ctx
+                .load_texture("openm3c_wordmark", color_img, TextureOptions::LINEAR);
+            (tex, w as f32 / h as f32)
+        });
+
+        let (tx, rx) = spawn_flash_worker(cc.egui_ctx.clone());
+        let default_port = list_serial_ports().into_iter().next().unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                "/dev/ttyACM0".into()
+            } else {
+                "COM3".into()
+            }
+        });
+
+        let (mut settings, existed) = AppSettings::load_or_default(default_port);
+        if settings.selected_ecu_idx >= ECU_FAMILIES.len() || !ECU_FAMILIES[settings.selected_ecu_idx].enabled {
+            settings.selected_ecu_idx = 0;
+        }
+        let show_first_run_prompt = !existed && !settings.device_configured;
+        let draft_settings = settings.clone();
+        let key_store = KeyStore::load_or_default();
+        let key_input = key_store.active_key.clone();
+
+        // Create automatic session log file inside `logs/`
+        let ldir = logs_dir();
+        let _ = std::fs::create_dir_all(&ldir);
+        let log_path = ldir.join(format!(
+            "OpenM3C_{}.log",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        ));
+        let session_log_file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+
+        let mut app = Self {
+            tx,
+            rx,
+            icon_tex,
+            wordmark_tex,
+            settings,
+            draft_settings,
+            key_store,
+            key_input,
+            active_seed: None,
+            active_vin: String::new(),
+            opened_bin: None,
+            session_log_file,
+            busy: false,
+            flash_active: false,
+            progress: 0.0,
+            vbatt: None,
+            logs: Vec::new(),
+            show_first_run_prompt,
+            show_settings: false,
+            show_help: false,
+            show_ecu_picker: false,
+            picker_tab: PickerTab::EcuFid,
+            picker_search: String::new(),
+            picker_group_by_module: false,
+            picker_temp_ecu_idx: 0,
+            picker_brand: "KTM",
+            picker_model_idx: 0,
+            pending_write: None,
+            error_popup: None,
+        };
+
+        let arch = if cfg!(target_pointer_width = "32") {
+            "32-bit x86 (op20pt32.dll compatible)"
+        } else {
+            "64-bit"
+        };
+        let ram_str = total_ram_mb()
+            .map(|mb| format!("{} MB", mb))
+            .unwrap_or_else(|| "Unknown".into());
+
+        app.push_log(LogLevel::Highlight, "OpenM3C started!");
+        app.push_log(LogLevel::Info, &format!("Current version: {}", APP_VERSION));
+        app.push_log(LogLevel::Info, "");
+        app.push_log(LogLevel::Info, &format!("CPU: {}", host_cpu_label()));
+        app.push_log(LogLevel::Info, &format!("OS: {} ({})", std::env::consts::OS, arch));
+        app.push_log(LogLevel::Info, &format!("RAM: {}", ram_str));
+        app.push_log(
+            LogLevel::Info,
+            &format!("Session log: {}", log_path.display()),
+        );
+        app.push_log(LogLevel::Info, "");
+        app.push_log(LogLevel::Info, "Ready...");
+        let fam = ECU_FAMILIES[app.settings.selected_ecu_idx];
+        app.push_log(
+            LogLevel::Highlight,
+            &format!("Selected family: FID {} — {}", fam.fid, fam.name),
+        );
+        app.push_log(
+            LogLevel::Info,
+            &format!(
+                "ECU key store loaded: {} user-saved key(s).",
+                app.key_store.entries.len()
+            ),
+        );
+        if !app.key_input.is_empty() {
+            app.push_log(
+                LogLevel::Info,
+                &format!("Stored active 4-byte ECU key: {}", app.key_input),
+            );
+        }
+        app.sync_keys_to_worker();
+
+        app
+    }
+
+    fn sync_keys_to_worker(&self) {
+        let mut known_keys = self.key_store.to_seed_map();
+        if let Some(ref ob) = self.opened_bin {
+            if let (Some(s), Some(k)) = (ob.seed, ob.key) {
+                known_keys.insert(s, k);
+            }
+        }
+        let typed = parse_bytes4(&self.key_input);
+        let stored_active = parse_bytes4(&self.key_store.active_key);
+        // If a seed is attached to the current box value, also map it directly;
+        // otherwise pass the 4-byte key as the manual fallback for unseen seeds.
+        let manual_key = if let (Some(s), Some(k)) = (self.active_seed, typed) {
+            known_keys.insert(s, k);
+            stored_active.or(Some(k))
+        } else {
+            typed.or(stored_active)
+        };
+        let _ = self.tx.send(Cmd::SyncKeys {
+            known_keys,
+            manual_key,
+        });
+    }
+
+    fn is_current_key_saved(&self) -> bool {
+        let Some(k) = parse_bytes4(&self.key_input) else {
+            return false;
+        };
+        if let Some(ref ob) = self.opened_bin {
+            if ob.bin_unsaved {
+                return false;
+            }
+        }
+        self.key_store.has_saved_pair(self.active_seed, k)
+    }
+
+    fn save_current_key(&mut self) {
+        let Some(key) = parse_bytes4(&self.key_input) else {
+            let msg = "Please enter a valid 4-byte hex key (8 hex digits, e.g. 12 34 56 78).".to_string();
+            self.push_log(LogLevel::Error, &msg);
+            self.error_popup = Some(("Invalid 4-Byte Key".into(), msg));
+            return;
+        };
+        let formatted = format_bytes4(key);
+        self.key_input = formatted.clone();
+        let source = self
+            .opened_bin
+            .as_ref()
+            .map(|b| b.filename.clone())
+            .unwrap_or_else(|| "Manual entry".to_string());
+        let vin = self.active_vin.clone();
+        self.key_store.upsert(self.active_seed, key, &vin, &source);
+        if let Some(ref mut ob) = self.opened_bin {
+            ob.bin_unsaved = false;
+        }
+        match self.key_store.save() {
+            Ok(()) => {
+                self.sync_keys_to_worker();
+                let seed_note = self
+                    .active_seed
+                    .map(|s| format!(" (Seed {})", format_bytes4(s)))
+                    .unwrap_or_default();
+                self.push_log(
+                    LogLevel::Success,
+                    &format!(
+                        "Saved 4-byte ECU key: {}{} -> {}",
+                        formatted,
+                        seed_note,
+                        keys_path().display()
+                    ),
+                );
+            }
+            Err(e) => {
+                let msg = format!("Could not save key store: {}", e);
+                self.push_log(LogLevel::Error, &msg);
+                self.error_popup = Some(("Save Key Failed".into(), msg));
+            }
+        }
+    }
+
+    fn load_bin_bytes(&mut self, filename: String, bytes: Vec<u8>, mark_bin_unsaved: bool) {
+        let vin = extract_bin_vin(&bytes).unwrap_or_else(|| "NOT FOUND".into());
+        let cal_id = extract_bin_cal_id(&bytes);
+        let sk = extract_bin_seed_key(&bytes);
+        let (seed, key) = match sk {
+            Some((s, k)) => (Some(s), Some(k)),
+            None => (None, None),
+        };
+        if let Some(k) = key {
+            self.key_input = format_bytes4(k);
+        } else {
+            self.key_input.clear();
+        }
+        self.active_seed = seed;
+        self.active_vin = vin.clone();
+        self.opened_bin = Some(OpenedBin {
+            filename: filename.clone(),
+            data: bytes,
+            vin: vin.clone(),
+            cal_id: cal_id.clone(),
+            seed,
+            key,
+            bin_unsaved: mark_bin_unsaved,
+        });
+        self.sync_keys_to_worker();
+
+        let seed_txt = seed
+            .map(format_bytes4)
+            .unwrap_or_else(|| "NOT FOUND".into());
+        let key_txt = key
+            .map(format_bytes4)
+            .unwrap_or_else(|| "NOT FOUND".into());
+        let status_txt = if mark_bin_unsaved { "UNSAVED" } else { "Saved" };
+        self.push_log(
+            LogLevel::Highlight,
+            &format!(
+                "Opened .bin: {} | VIN: {} | Seed: {} | Key: {} [{}]",
+                filename, vin, seed_txt, key_txt, status_txt
+            ),
+        );
+    }
+
+    fn prompt_open_bin(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open 256 KB M3C .bin File")
+            .add_filter("M3C Flash Binary", &["bin"])
+            .add_filter("All Files", &["*"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    if bytes.len() != M3C_FLASH_SIZE {
+                        let msg = format!(
+                            "Wrong file size: {} bytes (expected 262,144 bytes for M3C).",
+                            bytes.len()
+                        );
+                        self.push_log(LogLevel::Error, &msg);
+                        self.error_popup = Some(("Invalid File Size".into(), msg));
+                        return;
+                    }
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.load_bin_bytes(fname, bytes, true);
+                }
+                Err(e) => {
+                    let msg = format!("Could not open .bin file: {}", e);
+                    self.push_log(LogLevel::Error, &msg);
+                    self.error_popup = Some(("Open Failed".into(), msg));
+                }
+            }
+        }
+    }
+
+    fn prompt_save_opened_bin(&mut self) {
+        let Some(ref ob) = self.opened_bin else {
+            return;
+        };
+        let default_name = if !ob.filename.is_empty() {
+            ob.filename.clone()
+        } else {
+            self.build_read_filename(&ob.cal_id, &ob.vin)
+        };
+        let data_to_write = ob.data.clone();
+        let ob_seed = ob.seed;
+        let ob_vin = ob.vin.clone();
+
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_title("Save 256 KB M3C .bin File")
+            .set_file_name(&default_name)
+            .add_filter("M3C Flash Binary", &["bin"])
+            .save_file()
+        {
+            match std::fs::write(&save_path, &data_to_write) {
+                Ok(()) => {
+                    let saved_name = save_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| save_path.display().to_string());
+                    if let Some(ref mut ob_mut) = self.opened_bin {
+                        ob_mut.filename = saved_name.clone();
+                        ob_mut.bin_unsaved = false;
+                    }
+                    // Also persist the displayed 4-byte key into the software key store
+                    if let Some(k) = parse_bytes4(&self.key_input) {
+                        self.key_input = format_bytes4(k);
+                        self.key_store.upsert(ob_seed, k, &ob_vin, &saved_name);
+                        let _ = self.key_store.save();
+                        self.sync_keys_to_worker();
+                    }
+                    self.push_log(
+                        LogLevel::Success,
+                        &format!(
+                            "Saved 256 KB .bin to: {} (4-byte key stored in software).",
+                            save_path.display()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    let msg = format!("Failed to save .bin file: {}", e);
+                    self.push_log(LogLevel::Error, &msg);
+                    self.error_popup = Some(("Save Failed".into(), msg));
+                }
+            }
+        }
+    }
+
+    fn backend_options_for(&self, s: &AppSettings) -> Vec<(&'static str, BackendKind)> {
+        #[allow(unused_mut)]
+        let mut opts = Vec::new();
+        #[cfg(target_os = "windows")]
+        opts.push((
+            "Tactrix Inc. - OpenPort 2.0 J2534 ISO/CAN",
+            BackendKind::WindowsOpenPortJ2534,
+        ));
+        opts.push((
+            "Tactrix OpenPort 2.0 Serial (/dev/ttyACM0)",
+            BackendKind::OpenPortSerial(s.serial_port.clone()),
+        ));
+        #[cfg(target_os = "linux")]
+        opts.push((
+            "Linux SocketCAN (can0)",
+            BackendKind::LinuxSocketCan(s.socketcan_iface.clone()),
+        ));
+        opts.push(("Offline M3C ECU Simulator", BackendKind::Simulator));
+        opts
+    }
+
+    fn selected_backend(&self) -> (&'static str, BackendKind) {
+        let opts = self.backend_options_for(&self.settings);
+        let idx = self.settings.backend_idx.min(opts.len() - 1);
+        opts[idx].clone()
+    }
+
+    fn append_raw_log(&mut self, level: LogLevel, line: String) {
+        if let Some(ref mut f) = self.session_log_file {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+        self.logs.push(LogLine { text: line, level });
+    }
+
+    fn push_log(&mut self, level: LogLevel, msg: &str) {
+        if msg.is_empty() {
+            self.append_raw_log(level, String::new());
+        } else {
+            let ts = chrono::Local::now().format("%H:%M:%S");
+            self.append_raw_log(level, format!("[{}]: {}", ts, msg));
+        }
+    }
+
+    fn save_log_as(&mut self) {
+        let name = format!(
+            "OpenM3C_Log_{}.txt",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        if let Some(p) = rfd::FileDialog::new()
+            .set_file_name(&name)
+            .add_filter("Text Log", &["txt", "log"])
+            .save_file()
+        {
+            let body: String = self
+                .logs
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            match std::fs::write(&p, body) {
+                Ok(()) => self.push_log(LogLevel::Info, &format!("Saved log to {}", p.display())),
+                Err(e) => self.push_log(LogLevel::Error, &format!("Failed to save log: {}", e)),
+            }
+        }
+    }
+
+    fn build_read_filename(&self, cal_id: &str, vin: &str) -> String {
+        let clean = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect()
+        };
+        let mut parts = Vec::new();
+        let cal = clean(cal_id);
+        parts.push(if cal.is_empty() {
+            "M3C_Read".to_string()
+        } else {
+            cal
+        });
+        if self.settings.add_vin_to_filename {
+            let v = clean(vin);
+            if !v.is_empty() {
+                parts.push(v);
+            }
+        }
+        if self.settings.add_datetime_to_filename {
+            parts.push(chrono::Local::now().format("%Y%m%d_%H%M%S").to_string());
+        }
+        format!("{}.bin", parts.join("_"))
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Evt::Log(level, text) => self.append_raw_log(level, text),
+                Evt::ErrorPopup { title, message } => {
+                    self.error_popup = Some((title, message));
+                }
+                Evt::Progress(p) => self.progress = p.clamp(0.0, 1.0),
+                Evt::Vbatt(v) => self.vbatt = v,
+                Evt::FlashActive(a) => self.flash_active = a,
+                Evt::Busy(b) => self.busy = b,
+                Evt::UnlockedKey { seed, key, vin } => {
+                    self.key_input = format_bytes4(key);
+                    self.active_seed = Some(seed);
+                    self.active_vin = vin;
+                    // If user already had this active key saved manually, bind the live seed too
+                    if parse_bytes4(&self.key_store.active_key) == Some(key)
+                        && !self.key_store.has_saved_pair(Some(seed), key)
+                    {
+                        self.key_store
+                            .upsert(Some(seed), key, &self.active_vin, "Live ECU unlock");
+                        let _ = self.key_store.save();
+                        self.sync_keys_to_worker();
+                    }
+                }
+                Evt::ReadFinished { data, cal_id, vin } => {
+                    let default_name = self.build_read_filename(&cal_id, &vin);
+                    if let Some(save_path) = rfd::FileDialog::new()
+                        .set_title("Save 256 KB M3C Flash Read")
+                        .set_file_name(&default_name)
+                        .add_filter("M3C Flash Binary", &["bin"])
+                        .save_file()
+                    {
+                        match std::fs::write(&save_path, &data) {
+                            Ok(()) => {
+                                let saved_name = save_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| default_name.clone());
+                                self.load_bin_bytes(saved_name.clone(), data, false);
+                                if let Some(k) = parse_bytes4(&self.key_input) {
+                                    self.key_store
+                                        .upsert(self.active_seed, k, &vin, &saved_name);
+                                    let _ = self.key_store.save();
+                                    self.sync_keys_to_worker();
+                                }
+                                self.push_log(
+                                    LogLevel::Success,
+                                    &format!("Saved 256 KB dump to: {}", save_path.display()),
+                                );
+                            }
+                            Err(e) => {
+                                self.load_bin_bytes(default_name, data, true);
+                                self.push_log(
+                                    LogLevel::Error,
+                                    &format!("Failed to save file: {}", e),
+                                );
+                            }
+                        }
+                    } else {
+                        self.load_bin_bytes(default_name, data, true);
+                        self.push_log(
+                            LogLevel::Info,
+                            "Save canceled — dump kept open in memory (click 'Save .bin' to save it).",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn prompt_write_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select 256 KB M3C .bin File to Write")
+            .add_filter("M3C Flash Binary", &["bin"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(mut bytes) => {
+                    if bytes.len() != M3C_FLASH_SIZE {
+                        let msg = format!(
+                            "Wrong file size: {} bytes (expected 262,144 bytes).",
+                            bytes.len()
+                        );
+                        self.push_log(LogLevel::Error, &msg);
+                        self.error_popup = Some(("Invalid File Size".into(), msg));
+                        return;
+                    }
+                    let file_vin = extract_bin_vin(&bytes).unwrap_or_else(|| "NOT FOUND".into());
+                    let crc_status = match verify_checksums(&bytes) {
+                        Ok(rep) if rep.all_valid => {
+                            format!("VALID ({} CRC-16/MODBUS headers)", rep.blocks.len())
+                        }
+                        Ok(_) => match fix_checksums(&mut bytes) {
+                            Ok(fixed) => format!(
+                                "AUTO-CORRECTED ({} header(s) updated before flash)",
+                                fixed.fixed_count
+                            ),
+                            Err(e) => {
+                                let msg = format!("Checksum fix failed: {}", e);
+                                self.push_log(LogLevel::Error, &msg);
+                                self.error_popup = Some(("Checksum Error".into(), msg));
+                                return;
+                            }
+                        },
+                        Err(e) => {
+                            let msg = format!("Invalid M3C image: {}", e);
+                            self.push_log(LogLevel::Error, &msg);
+                            self.error_popup = Some(("Invalid Image".into(), msg));
+                            return;
+                        }
+                    };
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.load_bin_bytes(fname, bytes.clone(), true);
+                    self.pending_write = Some(PendingWrite {
+                        path_label: path.display().to_string(),
+                        image: bytes,
+                        file_vin,
+                        crc_status,
+                        confirmed: false,
+                    });
+                }
+                Err(e) => {
+                    self.push_log(LogLevel::Error, &format!("Could not read file: {}", e));
+                }
+            }
+        }
+    }
+
+    fn draw_header_banner(&self, ui: &mut egui::Ui) {
+        egui::Frame::none()
+            .fill(Color32::WHITE)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(175, 175, 175)))
+            .inner_margin(Margin::symmetric(14.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if let Some((ref tex, aspect)) = self.icon_tex {
+                        let h = 44.0_f32;
+                        let w = h * aspect;
+                        ui.image((tex.id(), Vec2::new(w, h)));
+                        ui.add_space(10.0);
+                    }
+                    if let Some((ref tex, aspect)) = self.wordmark_tex {
+                        let h = 42.0_f32;
+                        let w = h * aspect;
+                        ui.image((tex.id(), Vec2::new(w, h)));
+                    } else {
+                        ui.label(
+                            RichText::new("Open")
+                                .size(28.0)
+                                .strong()
+                                .color(Color32::from_rgb(18, 30, 48)),
+                        );
+                        ui.label(
+                            RichText::new("M3C")
+                                .size(28.0)
+                                .strong()
+                                .color(Color32::from_rgb(0, 112, 243)),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
+                        ui.label(
+                            RichText::new("Continental M3C CAN Flasher  •  OpenPort 2.0")
+                                .size(11.5)
+                                .color(Color32::from_rgb(90, 90, 90)),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_ecu_picker_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_ecu_picker {
+            return;
+        }
+        let mut open = true;
+        let mut apply_selection = false;
+        let mut cancel_clicked = false;
+        let mut open_help = false;
+
+        egui::Window::new("Select Vehicle / ECU")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_size(Vec2::new(640.0, 340.0));
+
+                // Tabs + Search bar (exact manual Image 3/4 layout)
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.picker_tab, PickerTab::EcuFid, "  ECU / FID  ");
+                    ui.selectable_value(
+                        &mut self.picker_tab,
+                        PickerTab::MotoExtreme,
+                        "  Moto / Extreme  ",
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.picker_search)
+                                .hint_text("Search ECU / Bike...")
+                                .desired_width(180.0),
+                        );
+                    });
+                });
+                ui.separator();
+
+                let q = self.picker_search.trim().to_lowercase();
+                let chk = |b: bool| if b { "☑" } else { "☐" };
+
+                match self.picker_tab {
+                    PickerTab::EcuFid => {
+                        egui::Frame::none()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                            .show(ui, |ui| {
+                                // Black table header matching BitBox manual
+                                egui::Frame::none()
+                                    .fill(Color32::from_rgb(18, 18, 18))
+                                    .inner_margin(Margin::symmetric(6.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.allocate_ui(Vec2::new(42.0, 16.0), |ui| {
+                                                ui.label(RichText::new("FID").color(Color32::WHITE).strong());
+                                            });
+                                            ui.allocate_ui(Vec2::new(430.0, 16.0), |ui| {
+                                                ui.label(RichText::new("ECU Name").color(Color32::WHITE).strong());
+                                            });
+                                            for col_hdr in ["R", "VR", "W", "CS"] {
+                                                ui.allocate_ui(Vec2::new(26.0, 16.0), |ui| {
+                                                    ui.label(RichText::new(col_hdr).color(Color32::WHITE).strong());
+                                                });
+                                            }
+                                        });
+                                    });
+
+                                egui::ScrollArea::vertical().max_height(225.0).show(ui, |ui| {
+                                    let mut last_group = "";
+                                    for (idx, fam) in ECU_FAMILIES.iter().enumerate() {
+                                        if !q.is_empty()
+                                            && !fam.name.to_lowercase().contains(&q)
+                                            && !fam.fid.to_string().contains(&q)
+                                            && !fam.module_group.to_lowercase().contains(&q)
+                                        {
+                                            continue;
+                                        }
+                                        if self.picker_group_by_module && fam.module_group != last_group {
+                                            last_group = fam.module_group;
+                                            egui::Frame::none()
+                                                .fill(Color32::from_rgb(228, 228, 228))
+                                                .inner_margin(Margin::symmetric(6.0, 3.0))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.label(RichText::new(fam.module_group).strong().size(12.0));
+                                                });
+                                        }
+
+                                        let selected = self.picker_temp_ecu_idx == idx;
+                                        let row_bg = if selected {
+                                            Color32::from_rgb(212, 42, 32)
+                                        } else {
+                                            Color32::WHITE
+                                        };
+                                        let txt_col = if selected {
+                                            Color32::WHITE
+                                        } else if fam.enabled {
+                                            Color32::from_rgb(20, 65, 185)
+                                        } else {
+                                            Color32::from_rgb(145, 145, 145)
+                                        };
+
+                                        let resp = egui::Frame::none()
+                                            .fill(row_bg)
+                                            .inner_margin(Margin::symmetric(6.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.allocate_ui(Vec2::new(42.0, 16.0), |ui| {
+                                                        ui.label(RichText::new(format!("{}", fam.fid)).color(txt_col));
+                                                    });
+                                                    ui.allocate_ui(Vec2::new(430.0, 16.0), |ui| {
+                                                        ui.label(RichText::new(fam.name).color(txt_col));
+                                                    });
+                                                    for flag in [fam.can_read, fam.can_vr, fam.can_write, fam.can_cs] {
+                                                        ui.allocate_ui(Vec2::new(26.0, 16.0), |ui| {
+                                                            ui.label(RichText::new(chk(flag)).color(txt_col));
+                                                        });
+                                                    }
+                                                });
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+
+                                        if fam.enabled {
+                                            if resp.clicked() {
+                                                self.picker_temp_ecu_idx = idx;
+                                            }
+                                            if resp.double_clicked() {
+                                                self.picker_temp_ecu_idx = idx;
+                                                apply_selection = true;
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    PickerTab::MotoExtreme => {
+                        // Brand / Model / Engine 3-pane selector (Image 5, p. 7)
+                        ui.columns(2, |cols| {
+                            cols[0].label(RichText::new("Brand").strong());
+                            egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                                .show(&mut cols[0], |ui| {
+                                    ui.set_min_height(105.0);
+                                    for b in ["KTM", "Husqvarna", "GasGas"] {
+                                        if ui.selectable_label(self.picker_brand == b, b).clicked() {
+                                            self.picker_brand = b;
+                                            self.picker_model_idx = 0;
+                                        }
+                                    }
+                                });
+
+                            cols[1].label(RichText::new("Model").strong());
+                            egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                                .show(&mut cols[1], |ui| {
+                                    ui.set_min_height(105.0);
+                                    let models: Vec<(usize, &MotoVehicle)> = MOTO_VEHICLES
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, v)| {
+                                            v.brand == self.picker_brand
+                                                && (q.is_empty()
+                                                    || v.model.to_lowercase().contains(&q)
+                                                    || v.engine.to_lowercase().contains(&q))
+                                        })
+                                        .collect();
+                                    for (list_i, (_, v)) in models.iter().enumerate() {
+                                        let fam = ECU_FAMILIES[v.ecu_idx];
+                                        let lbl = if fam.enabled {
+                                            format!("{} ({})", v.model, v.years)
+                                        } else {
+                                            format!("{} ({}) [M4C — Soon]", v.model, v.years)
+                                        };
+                                        let txt = RichText::new(lbl).color(if fam.enabled {
+                                            Color32::from_rgb(20, 65, 185)
+                                        } else {
+                                            Color32::from_rgb(145, 145, 145)
+                                        });
+                                        if ui
+                                            .selectable_label(self.picker_model_idx == list_i, txt)
+                                            .clicked()
+                                        {
+                                            self.picker_model_idx = list_i;
+                                            if fam.enabled {
+                                                self.picker_temp_ecu_idx = v.ecu_idx;
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.add_space(6.0);
+                        // Bottom details row showing Engine | FID | ECU Type | R VR W CS
+                        let matched: Vec<&MotoVehicle> = MOTO_VEHICLES
+                            .iter()
+                            .filter(|v| {
+                                v.brand == self.picker_brand
+                                    && (q.is_empty()
+                                        || v.model.to_lowercase().contains(&q)
+                                        || v.engine.to_lowercase().contains(&q))
+                            })
+                            .collect();
+                        if let Some(v) = matched.get(self.picker_model_idx) {
+                            let fam = ECU_FAMILIES[v.ecu_idx];
+                            egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                                .inner_margin(Margin::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{} {}", v.brand, v.model)).strong());
+                                        ui.separator();
+                                        ui.label(v.engine);
+                                        ui.separator();
+                                        ui.label(format!("FID {}", fam.fid));
+                                        ui.separator();
+                                        ui.label(format!(
+                                            "R:{} VR:{} W:{} CS:{}",
+                                            chk(fam.can_read),
+                                            chk(fam.can_vr),
+                                            chk(fam.can_write),
+                                            chk(fam.can_cs)
+                                        ));
+                                    });
+                                    if !fam.enabled {
+                                        ui.label(
+                                            RichText::new("Continental M4C (2024+ TBI) support is planned and not enabled yet.")
+                                                .small()
+                                                .color(Color32::from_rgb(150, 70, 30)),
+                                        );
+                                    }
+                                });
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            ECU_FAMILIES[self.picker_temp_ecu_idx].enabled,
+                            egui::Button::new("    OK    "),
+                        )
+                        .clicked()
+                    {
+                        apply_selection = true;
+                    }
+                    if ui.button("  Cancel  ").clicked() {
+                        cancel_clicked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("  Help  ").clicked() {
+                            open_help = true;
+                        }
+                        if self.picker_tab == PickerTab::EcuFid {
+                            ui.checkbox(&mut self.picker_group_by_module, "Group by Module");
+                        }
+                    });
+                });
+            });
+
+        if apply_selection && ECU_FAMILIES[self.picker_temp_ecu_idx].enabled {
+            self.settings.selected_ecu_idx = self.picker_temp_ecu_idx;
+            let _ = self.settings.save();
+            let fam = ECU_FAMILIES[self.settings.selected_ecu_idx];
+            self.push_log(
+                LogLevel::Highlight,
+                &format!("Selected family: FID {} — {}", fam.fid, fam.name),
+            );
+            open = false;
+        }
+        if open_help {
+            self.show_help = true;
+        }
+        if cancel_clicked || !open {
+            self.show_ecu_picker = false;
+        }
+    }
+}
+
+impl Drop for OpenM3cApp {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Shutdown);
+    }
+}
+
+impl eframe::App for OpenM3cApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_events();
+        if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        // Closing the window exits the process and would kill the worker thread
+        // mid-erase/mid-write, so refuse to close while an ECU operation runs.
+        if self.busy && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.error_popup = Some((
+                "ECU Operation In Progress".into(),
+                "OpenM3C cannot be closed while an ECU read/write is running. \
+                 Interrupting a flash write can permanently brick the ECU."
+                    .into(),
+            ));
+        }
+
+        // 1. Black Top Menu Bar (Settings | Logs ▾ | Check / Fix CRC | Release ECU)
+        egui::TopBottomPanel::top("menu_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(12, 12, 12))
+                    .inner_margin(Margin::symmetric(8.0, 4.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let menu_btn = |ui: &mut egui::Ui, label: &str| {
+                        ui.add(
+                            egui::Button::new(RichText::new(label).color(Color32::WHITE).size(12.5))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                        )
+                    };
+                    if menu_btn(ui, "Settings").clicked() {
+                        self.draft_settings = self.settings.clone();
+                        self.show_settings = true;
+                    }
+
+                    // BitBox-style Logs dropdown menu (manual p. 10)
+                    ui.menu_button(RichText::new("Logs ▾").color(Color32::WHITE).size(12.5), |ui| {
+                        if ui.button("Open Logs folder").clicked() {
+                            open_folder_in_os(&logs_dir());
+                            ui.close_menu();
+                        }
+                        if ui.button("Save log file as...").clicked() {
+                            self.save_log_as();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Clear screen log").clicked() {
+                            self.logs.clear();
+                            ui.close_menu();
+                        }
+                    });
+
+                    if menu_btn(ui, "Open .bin").clicked() && !self.busy {
+                        self.prompt_open_bin();
+                    }
+
+                    if menu_btn(ui, "Check / Fix CRC").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Select 256 KB .bin to Verify / Fix CRC-16/MODBUS")
+                            .add_filter("M3C Flash Binary", &["bin"])
+                            .pick_file()
+                        {
+                            if let Ok(mut bytes) = std::fs::read(&path) {
+                                match verify_checksums(&bytes) {
+                                    Ok(rep) if rep.all_valid => {
+                                        self.push_log(
+                                            LogLevel::Success,
+                                            &format!(
+                                                "CRC-16 OK ({} headers valid): {}",
+                                                rep.blocks.len(),
+                                                path.display()
+                                            ),
+                                        );
+                                    }
+                                    Ok(_) => {
+                                        if let Ok(fixed) = fix_checksums(&mut bytes) {
+                                            let out_path = path.with_file_name(format!(
+                                                "{}_CHK_OK.bin",
+                                                path.file_stem()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            ));
+                                            if std::fs::write(&out_path, &bytes).is_ok() {
+                                                self.push_log(
+                                                    LogLevel::Success,
+                                                    &format!(
+                                                        "Fixed {} header(s) and saved: {}",
+                                                        fixed.fixed_count,
+                                                        out_path.display()
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => self.push_log(LogLevel::Error, &e.to_string()),
+                                }
+                            }
+                        }
+                    }
+
+                    if self.flash_active && !self.busy && menu_btn(ui, "Release ECU").clicked() {
+                        let _ = self.tx.send(Cmd::ReleaseSession);
+                    }
+                });
+            });
+
+        // 2. Bottom Status Bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(196, 196, 196))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(155, 155, 155)))
+                    .inner_margin(Margin::symmetric(10.0, 5.0)),
+            )
+            .show(ctx, |ui| {
+                let (dev_label, _) = self.selected_backend();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Selected device: {}", dev_label))
+                            .size(12.0)
+                            .color(Color32::from_rgb(55, 55, 55)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mode_txt = if self.flash_active {
+                            "State: FLASH MODE"
+                        } else if self.busy {
+                            "State: BUSY"
+                        } else {
+                            "State: Ready"
+                        };
+                        ui.label(
+                            RichText::new(mode_txt)
+                                .size(12.0)
+                                .color(if self.flash_active {
+                                    Color32::from_rgb(195, 35, 30)
+                                } else {
+                                    Color32::from_rgb(55, 55, 55)
+                                }),
+                        );
+                        if let Some(v) = self.vbatt {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("VBATT: {:.1}V", v))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(45, 45, 45)),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // 3. Central Panel
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(208, 208, 208))
+                    .inner_margin(Margin::same(0.0)),
+            )
+            .show(ctx, |ui| {
+                self.draw_header_banner(ui);
+
+                egui::Frame::none()
+                    .inner_margin(Margin::same(10.0))
+                    .show(ui, |ui| {
+                        // Top Row: Select Vehicle/ECU button + active family display
+                        let active_fam = ECU_FAMILIES[self.settings.selected_ecu_idx];
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("Select Vehicle / ECU     >")
+                                        .min_size(Vec2::new(226.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                self.picker_temp_ecu_idx = self.settings.selected_ecu_idx;
+                                self.show_ecu_picker = true;
+                            }
+                            ui.add_space(4.0);
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(218, 218, 218))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                                .inner_margin(Margin::symmetric(8.0, 5.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(ui.available_width(), 18.0));
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "FID {}: {}",
+                                                active_fam.fid, active_fam.name
+                                            ))
+                                            .size(12.2)
+                                            .color(Color32::from_rgb(25, 25, 25)),
+                                        );
+                                    });
+                                });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // ECU 4-Byte Security Key Bar (enter/save key + open/save .bin)
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(226, 226, 226))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(145, 145, 145)))
+                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("ECU Key (4-byte):")
+                                            .size(12.2)
+                                            .strong()
+                                            .color(Color32::from_rgb(25, 25, 25)),
+                                    );
+                                    let key_resp = ui.add_enabled(
+                                        !self.busy,
+                                        egui::TextEdit::singleline(&mut self.key_input)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text("XX XX XX XX")
+                                            .desired_width(106.0),
+                                    );
+                                    if key_resp.changed() {
+                                        // If user manually edits the key away from the opened .bin's key,
+                                        // detach active_seed so their manual 4-byte key applies cleanly.
+                                        let typed = parse_bytes4(&self.key_input);
+                                        if let Some(ref ob) = self.opened_bin {
+                                            if ob.key != typed {
+                                                self.active_seed = None;
+                                            }
+                                        }
+                                        self.sync_keys_to_worker();
+                                    }
+
+                                    let key_valid = parse_bytes4(&self.key_input).is_some();
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy && key_valid,
+                                            egui::Button::new("Save Key")
+                                                .min_size(Vec2::new(72.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.save_current_key();
+                                    }
+
+                                    ui.separator();
+
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new("Open .bin...")
+                                                .min_size(Vec2::new(78.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.prompt_open_bin();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy && self.opened_bin.is_some(),
+                                            egui::Button::new("Save .bin...")
+                                                .min_size(Vec2::new(76.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.prompt_save_opened_bin();
+                                    }
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (status_txt, status_col) = if self.key_input.trim().is_empty() {
+                                            (
+                                                "No key entered".to_string(),
+                                                Color32::from_rgb(95, 95, 95),
+                                            )
+                                        } else if !key_valid {
+                                            (
+                                                "● Invalid (4 hex bytes)".to_string(),
+                                                Color32::from_rgb(205, 25, 25),
+                                            )
+                                        } else if let Some(ref ob) = self.opened_bin {
+                                            if ob.bin_unsaved {
+                                                (
+                                                    "● Unsaved (New .bin)".to_string(),
+                                                    Color32::from_rgb(205, 25, 25),
+                                                )
+                                            } else if !self.is_current_key_saved() {
+                                                (
+                                                    "● Unsaved".to_string(),
+                                                    Color32::from_rgb(205, 25, 25),
+                                                )
+                                            } else {
+                                                (
+                                                    "● Saved".to_string(),
+                                                    Color32::from_rgb(20, 135, 50),
+                                                )
+                                            }
+                                        } else if !self.is_current_key_saved() {
+                                            (
+                                                "● Unsaved".to_string(),
+                                                Color32::from_rgb(205, 25, 25),
+                                            )
+                                        } else {
+                                            (
+                                                "● Saved".to_string(),
+                                                Color32::from_rgb(20, 135, 50),
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(status_txt)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(status_col),
+                                        );
+                                    });
+                                });
+
+                                if let Some(ref ob) = self.opened_bin {
+                                    ui.add_space(3.0);
+                                    ui.horizontal(|ui| {
+                                        let seed_txt = ob
+                                            .seed
+                                            .map(format_bytes4)
+                                            .unwrap_or_else(|| "N/A".into());
+                                        let key_txt = ob
+                                            .key
+                                            .map(format_bytes4)
+                                            .unwrap_or_else(|| "N/A".into());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Loaded .bin: {}   |   VIN: {}   |   Seed: {}   |   Key: {}",
+                                                ob.filename, ob.vin, seed_txt, key_txt
+                                            ))
+                                            .size(11.3)
+                                            .color(Color32::from_rgb(55, 55, 65)),
+                                        );
+                                    });
+                                }
+                            });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Main Two-Column Area
+                        let main_height = (ui.available_height() - 36.0).max(240.0);
+                        ui.horizontal_top(|ui| {
+                            // LEFT COLUMN: Action buttons
+                            ui.allocate_ui(Vec2::new(226.0, main_height), |ui| {
+                                ui.vertical(|ui| {
+                                    let (_, backend) = self.selected_backend();
+                                    let btn_h = 28.0;
+
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new("Identify")
+                                                .min_size(Vec2::new(226.0, btn_h)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = self.tx.send(Cmd::Identify(backend.clone()));
+                                    }
+                                    ui.add_space(5.0);
+
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Read")
+                                                    .min_size(Vec2::new(109.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.busy = true;
+                                            let _ = self.tx.send(Cmd::ReadFlash(backend.clone()));
+                                        }
+                                        ui.add_space(2.0);
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Write")
+                                                    .min_size(Vec2::new(109.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.prompt_write_file();
+                                        }
+                                    });
+                                    ui.add_space(5.0);
+
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Help")
+                                                .min_size(Vec2::new(226.0, btn_h)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.show_help = true;
+                                    }
+
+                                    // Push EEPROM (greyed-out until M4C) + DTC buttons to bottom
+                                    let bottom_rows_h = btn_h * 2.0 + 9.0;
+                                    let spacer = (ui.available_height() - bottom_rows_h).max(10.0);
+                                    ui.add_space(spacer);
+
+                                    // Greyed-out Read EEPROM / Write EEPROM (pending M4C support)
+                                    let eeprom_tip = "EEPROM Read/Write is disabled for M3C and will be enabled when Continental M4C (2024+ TBI) support is added.";
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Read EEPROM")
+                                                .min_size(Vec2::new(109.0, btn_h)),
+                                        )
+                                        .on_disabled_hover_text(eeprom_tip);
+                                        ui.add_space(2.0);
+                                        ui.add_enabled(
+                                            false,
+                                            egui::Button::new("Write EEPROM")
+                                                .min_size(Vec2::new(109.0, btn_h)),
+                                        )
+                                        .on_disabled_hover_text(eeprom_tip);
+                                    });
+                                    ui.add_space(5.0);
+
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Read DTC")
+                                                    .min_size(Vec2::new(109.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = self.tx.send(Cmd::ReadDtc(backend.clone()));
+                                        }
+                                        ui.add_space(2.0);
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new("Clear DTC")
+                                                    .min_size(Vec2::new(109.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = self.tx.send(Cmd::ClearDtc(backend));
+                                        }
+                                    });
+                                });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // RIGHT COLUMN: White Log Console with Right-Click Context Menu
+                            let mut ctx_save_log = false;
+                            let mut ctx_copy_log = false;
+                            let mut ctx_open_folder = false;
+
+                            let log_frame = egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(130, 130, 130)))
+                                .inner_margin(Margin::same(8.0))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(Vec2::new(
+                                        ui.available_width(),
+                                        main_height - 16.0,
+                                    ));
+                                    egui::ScrollArea::vertical()
+                                        .max_height(main_height - 16.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            for line in &self.logs {
+                                                let col = match line.level {
+                                                    LogLevel::Info => Color32::from_rgb(20, 20, 20),
+                                                    LogLevel::Highlight => {
+                                                        Color32::from_rgb(20, 50, 215)
+                                                    }
+                                                    LogLevel::Success => {
+                                                        Color32::from_rgb(20, 135, 50)
+                                                    }
+                                                    LogLevel::Error => {
+                                                        Color32::from_rgb(205, 30, 25)
+                                                    }
+                                                };
+                                                ui.label(
+                                                    RichText::new(&line.text)
+                                                        .size(12.5)
+                                                        .color(col),
+                                                );
+                                            }
+                                        });
+                                });
+
+                            log_frame.response.context_menu(|ui| {
+                                if ui.button("Save log as...").clicked() {
+                                    ctx_save_log = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Copy log to clipboard").clicked() {
+                                    ctx_copy_log = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Open Logs folder").clicked() {
+                                    ctx_open_folder = true;
+                                    ui.close_menu();
+                                }
+                            });
+
+                            if ctx_save_log {
+                                self.save_log_as();
+                            }
+                            if ctx_copy_log {
+                                let all: String = self
+                                    .logs
+                                    .iter()
+                                    .map(|l| l.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ctx.copy_text(all);
+                                self.push_log(LogLevel::Info, "Copied log text to clipboard.");
+                            }
+                            if ctx_open_folder {
+                                open_folder_in_os(&logs_dir());
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Full-Width Progress Bar
+                        let pct = self.progress * 100.0;
+                        let pb = egui::ProgressBar::new(self.progress)
+                            .desired_height(22.0)
+                            .fill(Color32::from_rgb(56, 155, 225))
+                            .text(
+                                RichText::new(format!("{:.1}%", pct))
+                                    .color(Color32::from_rgb(20, 20, 20)),
+                            );
+                        ui.add(pb);
+                    });
+            });
+
+        // First-Run Device Prompt (manual p. 3, Image 1)
+        if self.show_first_run_prompt {
+            egui::Window::new("OpenM3C — First Run Setup")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label("J2534 / CAN device not configured yet. Do you want to set your device now?");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("    Yes    ").clicked() {
+                            self.show_first_run_prompt = false;
+                            self.draft_settings = self.settings.clone();
+                            self.show_settings = true;
+                        }
+                        if ui.button("    No    ").clicked() {
+                            self.show_first_run_prompt = false;
+                        }
+                    });
+                });
+        }
+
+        // Settings Modal (manual p. 4, Image 2: Device + Filename options + Apply/Cancel)
+        if self.show_settings {
+            let mut open = true;
+            let mut apply_clicked = false;
+            let mut cancel_clicked = false;
+            egui::Window::new("Settings")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(410.0);
+                    ui.label(RichText::new("Devices:").strong());
+                    let opts = self.backend_options_for(&self.draft_settings);
+                    if self.draft_settings.backend_idx >= opts.len() {
+                        self.draft_settings.backend_idx = 0;
+                    }
+                    egui::ComboBox::from_id_salt("settings_device_combo")
+                        .selected_text(opts[self.draft_settings.backend_idx].0)
+                        .width(380.0)
+                        .show_ui(ui, |ui| {
+                            for (i, (lbl, _)) in opts.iter().enumerate() {
+                                ui.selectable_value(&mut self.draft_settings.backend_idx, i, *lbl);
+                            }
+                        });
+
+                    let chosen = opts[self.draft_settings.backend_idx].1.clone();
+                    if matches!(chosen, BackendKind::OpenPortSerial(_)) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Serial Port:");
+                            ui.text_edit_singleline(&mut self.draft_settings.serial_port);
+                        });
+                    }
+                    #[cfg(target_os = "linux")]
+                    if matches!(chosen, BackendKind::LinuxSocketCan(_)) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("SocketCAN Interface:");
+                            ui.text_edit_singleline(&mut self.draft_settings.socketcan_iface);
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Options:").strong());
+                    ui.checkbox(
+                        &mut self.draft_settings.add_vin_to_filename,
+                        "Filename: Add VIN to filename",
+                    );
+                    ui.checkbox(
+                        &mut self.draft_settings.add_datetime_to_filename,
+                        "Filename: Add date/time to filename",
+                    );
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("   Apply   ").clicked() {
+                            apply_clicked = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("  Cancel  ").clicked() {
+                                cancel_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            if apply_clicked {
+                self.draft_settings.device_configured = true;
+                self.settings = self.draft_settings.clone();
+                match self.settings.save() {
+                    Ok(()) => {
+                        let (lbl, _) = self.selected_backend();
+                        self.push_log(
+                            LogLevel::Highlight,
+                            &format!("Settings saved. Selected device: {}", lbl),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_log(LogLevel::Error, &format!("Could not save settings: {}", e));
+                    }
+                }
+                self.show_settings = false;
+            } else if cancel_clicked || !open {
+                self.show_settings = false;
+            }
+        }
+
+        // Enhanced Select Vehicle / ECU Modal
+        self.render_ecu_picker_modal(ctx);
+
+        // Help / Pinout Modal
+        if self.show_help {
+            let mut open = true;
+            egui::Window::new("OpenM3C Help & Pinout")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(450.0);
+                    ui.label(RichText::new("Continental M3C Bench / OBD-II Wiring (500 kbps CAN)").strong());
+                    ui.label("• CAN-H : ECU Pin B1  <->  OpenPort OBD-II Pin 6");
+                    ui.label("• CAN-L : ECU Pin C1  <->  OpenPort OBD-II Pin 14");
+                    ui.label("• +12V  : ECU Pin A4 & B4  <->  OpenPort Pin 16 (+12V supply)");
+                    ui.label("• GND   : ECU Pin M4  <->  OpenPort Pin 4 & 5 (GND)");
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Recommended Workflow").strong());
+                    ui.label("1. Click 'Identify' to verify communication (safe, read-only).");
+                    ui.label("2. Click 'Read' to save a full 256 KB stock backup before modifying anything.");
+                    ui.label("3. Edit your .bin in TunerPro (CRC-16/MODBUS is verified & auto-fixed on Write).");
+                    ui.label("4. Connect a stable 12V+ battery charger before clicking 'Write'.");
+                    ui.label("5. After finishing, cycle ignition OFF for 5s, then ON.");
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Logs & Settings").strong());
+                    ui.label("• Every session is automatically logged in the 'logs' folder.");
+                    ui.label("• Right-click inside the log window to save or copy the current log.");
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        self.show_help = false;
+                    }
+                });
+            if !open {
+                self.show_help = false;
+            }
+        }
+
+        // Write Confirmation Modal
+        let mut start_write: Option<Vec<u8>> = None;
+        let mut cancel_write = false;
+        if let Some(ref mut pw) = self.pending_write {
+            egui::Window::new("⚠ Confirm ECU Flash Write (256 KB)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(430.0);
+                    ui.label(format!("File: {}", pw.path_label));
+                    ui.label(format!("File VIN: {}", pw.file_vin));
+                    ui.label(format!("Checksum: {}", pw.crc_status));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Keep a stable 12V+ charger/bench supply connected (~60–90s write). Do NOT interrupt power or unplug USB!",
+                        )
+                        .color(Color32::from_rgb(195, 30, 25)),
+                    );
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut pw.confirmed,
+                        "I confirm stable 12V+ power and want to write this 256 KB image to the ECU.",
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel_write = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                pw.confirmed,
+                                egui::Button::new(
+                                    RichText::new("Start Flash")
+                                        .color(Color32::from_rgb(200, 30, 25))
+                                        .strong(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            start_write = Some(pw.image.clone());
+                            cancel_write = true;
+                        }
+                    });
+                });
+        }
+        if let Some(img) = start_write {
+            let (_, backend) = self.selected_backend();
+            // Mark busy now (not when the worker's Busy event arrives) so the
+            // buttons and the close-guard are locked from the first frame.
+            self.busy = true;
+            let _ = self.tx.send(Cmd::WriteFlash { backend, image: img });
+        }
+        if cancel_write {
+            self.pending_write = None;
+        }
+
+        // Error Message Popup
+        let mut close_err = false;
+        if let Some((ref title, ref msg)) = self.error_popup {
+            egui::Window::new(format!("⚠ {}", title))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(13.0)
+                            .color(Color32::from_rgb(185, 25, 20)),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("    OK    ").clicked() {
+                            close_err = true;
+                        }
+                    });
+                });
+        }
+        if close_err {
+            self.error_popup = None;
+        }
+    }
+}
