@@ -374,6 +374,37 @@ impl KeyStore {
     }
 }
 
+/// Result of Check / Fix CRC on one file's bytes.
+#[derive(Debug)]
+enum CrcCheck {
+    /// All stored CRCs already match.
+    Valid { headers: usize },
+    /// Some CRCs were rewritten in the buffer.
+    Fixed { headers: usize, fixes: Vec<FixedHeader> },
+}
+
+impl CrcCheck {
+    fn headers(&self) -> usize {
+        match self {
+            CrcCheck::Valid { headers } | CrcCheck::Fixed { headers, .. } => *headers,
+        }
+    }
+}
+
+/// Verify `bytes`, repairing them in place if needed. `Err` carries the message.
+fn crc_check(bytes: &mut [u8]) -> Result<CrcCheck, String> {
+    let rep = verify_checksums(bytes).map_err(|e| e.to_string())?;
+    let headers = rep.blocks.len();
+    if rep.all_valid {
+        return Ok(CrcCheck::Valid { headers });
+    }
+    let fixed = fix_checksums(bytes).map_err(|e| format!("CRC repair failed: {}", e))?;
+    Ok(CrcCheck::Fixed {
+        headers,
+        fixes: fixed.fixed,
+    })
+}
+
 struct OpenedBin {
     filename: String,
     data: Vec<u8>,
@@ -1168,6 +1199,8 @@ struct OpenM3cApp {
     picker_model_idx: usize,
     pending_write: Option<PendingWrite>,
     error_popup: Option<(String, String)>,
+    /// Non-error result shown in a popup (e.g. Check / Fix CRC).
+    info_popup: Option<(String, String)>,
 }
 
 impl OpenM3cApp {
@@ -1253,6 +1286,7 @@ impl OpenM3cApp {
             picker_model_idx: 0,
             pending_write: None,
             error_popup: None,
+            info_popup: None,
         };
 
         let arch = if cfg!(target_pointer_width = "32") {
@@ -1789,64 +1823,88 @@ impl OpenM3cApp {
                 return;
             }
         };
-        match verify_checksums(&bytes) {
-            Ok(rep) if rep.all_valid => {
-                self.push_log(
-                    LogLevel::Success,
-                    &format!("CRC-16 OK ({} headers valid): {}", rep.blocks.len(), path.display()),
-                );
-                if rep.blocks.len() != EXPECTED_CRC_HEADERS {
-                    self.push_log(
-                        LogLevel::Error,
-                        &format!(
-                            "Warning: {} CRC headers found; stock M3C images have {}.",
-                            rep.blocks.len(),
-                            EXPECTED_CRC_HEADERS
-                        ),
-                    );
-                }
-            }
-            Ok(_) => match fix_checksums(&mut bytes) {
-                Ok(fixed) => {
-                    for f in &fixed.fixed {
-                        self.push_log(
-                            LogLevel::Info,
-                            &format!(
-                                "  CRC @ 0x{:05X}: {:04X} -> {:04X}",
-                                f.crc_offset, f.old_crc, f.new_crc
-                            ),
-                        );
-                    }
-                    let out_path = path.with_file_name(format!(
-                        "{}_CHK_OK.bin",
-                        path.file_stem().unwrap_or_default().to_string_lossy()
-                    ));
-                    match std::fs::write(&out_path, &bytes) {
-                        Ok(()) => self.push_log(
-                            LogLevel::Success,
-                            &format!(
-                                "Fixed {} header(s) and saved a copy: {} (original unchanged)",
-                                fixed.fixed_count,
-                                out_path.display()
-                            ),
-                        ),
-                        Err(e) => {
-                            let msg = format!("Could not save {}: {}", out_path.display(), e);
-                            self.push_log(LogLevel::Error, &msg);
-                            self.error_popup = Some(("Check / Fix CRC".into(), msg));
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("CRC repair failed: {}", e);
-                    self.push_log(LogLevel::Error, &msg);
-                    self.error_popup = Some(("Check / Fix CRC".into(), msg));
-                }
-            },
-            Err(e) => {
-                let msg = e.to_string();
+        let fname = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let outcome = match crc_check(&mut bytes) {
+            Ok(o) => o,
+            Err(msg) => {
+                let msg = format!("{}: {}", fname, msg);
                 self.push_log(LogLevel::Error, &msg);
                 self.error_popup = Some(("Check / Fix CRC".into(), msg));
+                return;
+            }
+        };
+        let count_warning = if outcome.headers() != EXPECTED_CRC_HEADERS {
+            let w = format!(
+                "Warning: {} CRC header(s) found; stock M3C images have {}. Check this file came from an M3C ECU.",
+                outcome.headers(),
+                EXPECTED_CRC_HEADERS
+            );
+            self.push_log(LogLevel::Error, &w);
+            format!("\n\n{}", w)
+        } else {
+            String::new()
+        };
+        match outcome {
+            CrcCheck::Valid { headers } => {
+                self.push_log(
+                    LogLevel::Success,
+                    &format!("CRC-16 OK ({} headers valid): {}", headers, path.display()),
+                );
+                self.info_popup = Some((
+                    "Check / Fix CRC".into(),
+                    format!(
+                        "✔ CRC OK — all {} CRC-16 headers are valid.\n\n{}\n\nNothing was changed.{}",
+                        headers, fname, count_warning
+                    ),
+                ));
+            }
+            CrcCheck::Fixed { headers, fixes } => {
+                let mut lines = String::new();
+                for f in &fixes {
+                    let l = format!(
+                        "CRC @ 0x{:05X}: {:04X} -> {:04X}",
+                        f.crc_offset, f.old_crc, f.new_crc
+                    );
+                    self.push_log(LogLevel::Info, &format!("  {}", l));
+                    lines.push_str(&format!("\n  {}", l));
+                }
+                let out_path = path.with_file_name(format!(
+                    "{}_CHK_OK.bin",
+                    path.file_stem().unwrap_or_default().to_string_lossy()
+                ));
+                match std::fs::write(&out_path, &bytes) {
+                    Ok(()) => {
+                        self.push_log(
+                            LogLevel::Success,
+                            &format!(
+                                "Fixed {} of {} header(s) and saved a copy: {} (original unchanged)",
+                                fixes.len(),
+                                headers,
+                                out_path.display()
+                            ),
+                        );
+                        self.info_popup = Some((
+                            "Check / Fix CRC".into(),
+                            format!(
+                                "Fixed {} of {} CRC-16 header(s) in {}:{}\n\nSaved a corrected copy:\n{}\n\nThe original file was not changed.{}",
+                                fixes.len(),
+                                headers,
+                                fname,
+                                lines,
+                                out_path.display(),
+                                count_warning
+                            ),
+                        ));
+                    }
+                    Err(e) => {
+                        let msg = format!("Could not save {}: {}", out_path.display(), e);
+                        self.push_log(LogLevel::Error, &msg);
+                        self.error_popup = Some(("Check / Fix CRC".into(), msg));
+                    }
+                }
             }
         }
     }
@@ -2964,6 +3022,32 @@ impl eframe::App for OpenM3cApp {
             self.pending_write = None;
         }
 
+        // Info (result) Popup
+        let mut close_info = false;
+        if let Some((ref title, ref msg)) = self.info_popup {
+            egui::Window::new(title.as_str())
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .size(13.0)
+                            .color(Color32::from_rgb(20, 20, 20)),
+                    );
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("    OK    ").clicked() {
+                            close_info = true;
+                        }
+                    });
+                });
+        }
+        if close_info {
+            self.info_popup = None;
+        }
+
         // Error Message Popup
         let mut close_err = false;
         if let Some((ref title, ref msg)) = self.error_popup {
@@ -3024,6 +3108,38 @@ mod tests {
         s.backend_idx = 1;
         s.migrate();
         assert_eq!(s.backend_idx, 1);
+    }
+
+    #[test]
+    fn crc_check_reports_valid_file_unchanged() {
+        let mut img = m3c_core::sample::synthetic_image();
+        let orig = img.clone();
+        match crc_check(&mut img).unwrap() {
+            CrcCheck::Valid { headers } => assert_eq!(headers, 1),
+            other => panic!("expected Valid, got {:?}", other),
+        }
+        assert_eq!(img, orig);
+    }
+
+    #[test]
+    fn crc_check_reports_each_fixed_header() {
+        let mut img = m3c_core::sample::synthetic_image();
+        img[0x10] ^= 0xFF;
+        match crc_check(&mut img).unwrap() {
+            CrcCheck::Fixed { headers, fixes } => {
+                assert_eq!(headers, 1);
+                assert_eq!(fixes.len(), 1);
+                assert_eq!(fixes[0].crc_offset, m3c_core::sample::SAMPLE_CRC_OFFSET);
+            }
+            other => panic!("expected Fixed, got {:?}", other),
+        }
+        assert!(verify_checksums(&img).unwrap().all_valid);
+    }
+
+    #[test]
+    fn crc_check_rejects_wrong_size() {
+        let mut small = vec![0u8; 1000];
+        assert!(crc_check(&mut small).is_err());
     }
 
     #[test]
