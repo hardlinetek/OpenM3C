@@ -29,7 +29,7 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 - Keys are hidden in logs and CAN traces by default (Settings → Show 4-byte ECU keys).
 
 ### Other
-- Check / Fix CRC reports read, repair and save errors, lists the changed headers, and is disabled while busy.
+- Check / Fix CRC shows its result in a popup (all valid, or which headers were fixed and where the corrected copy was saved), reports read, repair and save errors, and is disabled while busy.
 - The window title shows the crate version (was hard-coded `1.2.0`).
 - CI: GitHub Actions builds and tests on 32-bit Windows with `clippy -D warnings`, and uploads the exe.
 - Release workflow: pushing a `vX.Y.Z` tag builds the exe and creates a draft GitHub Release with this changelog's notes.
