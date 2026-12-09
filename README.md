@@ -26,11 +26,38 @@ Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husq
   - Read-only `KWP 0x1A` identification (VIN, Calibration/Hardware ID, Flash Date, Part/Boot version).
   - Read & Clear Fault Codes (`KWP` / `OBD-II` / `UDS`) with KTM dash blink-code mapping.
 - **256 KB Full Flash Read & Write (`MC9S12XE`)**:
-  - Strict 262,144-byte size check, live VIN match verification, and automatic **CRC-16/MODBUS** checksum verification & repair before writing.
-  - Window close guard during active flash operations and automatic session logs in `logs/`.
+  - Strict 262,144-byte size check and live VIN match before anything is erased.
+  - **CRC-16/MODBUS** verification. If a file's checksums need repairing, the exact headers and values are shown and you must confirm before writing.
+  - **Read-back verification** after every write: the whole flash is read again and compared byte for byte.
+  - **Boot section protection**: Section 2 (pages `0x7E`/`0x7F`, boot code) is compared with the ECU and skipped when unchanged. Rewriting it needs an explicit opt-in.
+  - Writes are refused below **12.0 V** when the adapter reports supply voltage.
+  - Window close guard during active flash operations and automatic session logs.
 - **User-Managed 4-Byte ECU Security Key (Static Key Only)**:
   - Continental M3C ECUs store a static per-ECU 4-byte Seed (`0x3FE58..0x3FE5B`) and 4-byte Key (`0x3FE5C..0x3FE5F`).
   - **OpenM3C does not currently implement the Continental seed-key algorithm and bundles no ECU keys.** Unlocking an ECU requires providing its static 4-byte key — either by clicking **Open .bin...** on an existing 256 KB read of that ECU (shown with a red `Unsaved` status until saved to `openm3c_keys.json`) or by entering the 4-byte key manually.
+  - Without a key, OpenM3C stops before putting the ECU into flash mode. No guessed key is ever sent to a real ECU.
+  - Keys are hidden in logs and CAN traces unless you turn on **Settings → Show 4-byte ECU keys**, so logs are safe to share.
+
+---
+
+## How Unlock Works
+
+1. **Identify** (`1A 90/93/86/95`) reads VIN, calibration, date and version. No key is needed.
+2. **Flash mode** (`01 20`) and the fixed `NB1` access string (`7D 4E 42 31`), the same for every ECU.
+3. **Seed 1**: the ECU answers `01 54` with `05 A0 s0 s1 s2 s3` — the seed stored at `0x3FE58`. OpenM3C replies `05 65 k0 k1 k2 k3` with the matching key.
+4. The 36 RAM flash-driver blocks are uploaded (`blocks.rs`).
+5. **Seed 2**: the RAM driver sends the same stored seed and compares the reply directly with the key stored at `0x3FE5C`.
+
+OpenM3C does not calculate keys. It looks the key up from your key store, from an opened `.bin` of that ECU, or from the key you typed. To unlock an ECU you have never read, you need its key from a BDM read, an earlier backup of that ECU, or its owner.
+
+## Data Folder
+
+Settings, `openm3c_keys.json` and session logs are stored per user:
+
+- Windows: `%APPDATA%\OpenM3C`
+- Linux: `$XDG_CONFIG_HOME/openm3c` (usually `~/.config/openm3c`)
+
+On first start, 0.2 copies `openm3c_settings.json` and `openm3c_keys.json` from the exe folder (the 0.1 location) if they exist. The originals are left in place. If the key store cannot be read, it is renamed to `openm3c_keys.json.corrupt-<date>` instead of being overwritten.
 
 ---
 
@@ -68,6 +95,7 @@ sudo ip link set can0 up type can bitrate 500000
 ```powershell
 cargo test --target i686-pc-windows-msvc
 ```
+The simulator tests cover connect without a key, a wrong key, wrong VIN, low voltage, the boot-section guard, and verify-after-write detecting a corrupted block. Set `M3C_TEST_BIN` to a stock 256 KB read to also run the real-image checksum test.
 
 ---
 

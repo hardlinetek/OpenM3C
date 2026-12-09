@@ -6,6 +6,7 @@ pub mod blocks;
 pub mod checksum;
 pub mod diagnostics;
 pub mod flasher;
+pub mod sample;
 
 use std::time::Duration;
 use thiserror::Error;
@@ -76,6 +77,12 @@ pub trait CanTransport: Send {
     /// Optional adapter firmware/DLL version string (e.g. via J2534 `PassThruReadVersion`).
     fn device_version(&mut self) -> Option<String> {
         None
+    }
+
+    /// `true` only for the offline simulator. Real backends must never be sent
+    /// the simulator's made-up seed/key formula.
+    fn is_simulator(&self) -> bool {
+        false
     }
 }
 

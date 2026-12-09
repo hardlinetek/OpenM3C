@@ -158,10 +158,14 @@ impl OpenPortJ2534 {
             }
 
             // Pass-all 11-bit CAN filter (mask=0, pattern=0) so 0x7E8, 0x6B1, 0x6B3 all pass through
-            let mut mask = PassThruMsg::default();
-            mask.data_size = 4;
-            let mut pattern = PassThruMsg::default();
-            pattern.data_size = 4;
+            let mask = PassThruMsg {
+                data_size: 4,
+                ..Default::default()
+            };
+            let pattern = PassThruMsg {
+                data_size: 4,
+                ..Default::default()
+            };
 
             let filter_fn: Symbol<FnPassThruStartMsgFilter> = lib
                 .get(b"PassThruStartMsgFilter")
@@ -273,9 +277,11 @@ impl CanTransport for OpenPortJ2534 {
     }
 
     fn send_frame(&mut self, frame: &CanFrame) -> Result<()> {
-        let mut msg = PassThruMsg::default();
-        msg.protocol_id = PROTOCOL_CAN;
-        msg.tx_flags = 0;
+        let mut msg = PassThruMsg {
+            protocol_id: PROTOCOL_CAN,
+            tx_flags: 0,
+            ..Default::default()
+        };
         let id_be = frame.id.to_be_bytes();
         msg.data[0..4].copy_from_slice(&id_be);
         let dlc = (frame.dlc as usize).min(8);

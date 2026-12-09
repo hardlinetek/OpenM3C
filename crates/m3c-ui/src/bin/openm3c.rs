@@ -13,11 +13,12 @@ use eframe::egui::{
     self, Align, Color32, ColorImage, Layout, Margin, RichText, Rounding, Stroke, TextureHandle,
     TextureOptions, Vec2,
 };
-use m3c_core::checksum::{fix_checksums, verify_checksums};
+use m3c_core::checksum::{fix_checksums, verify_checksums, FixedHeader, EXPECTED_CRC_HEADERS};
 use m3c_core::diagnostics::{clear_dtcs, read_dtcs};
 use m3c_core::extract_bin_vin;
 use m3c_core::flasher::{
-    extract_bin_seed_key, format_bytes4, parse_bytes4, FlashProgress, M3cFlasher,
+    extract_bin_seed_key, format_bytes4, parse_bytes4, FlashProgress, M3cFlasher, WriteOptions,
+    DEFAULT_MIN_VBATT_MV,
 };
 use m3c_core::{CanTransport, M3C_FLASH_SIZE};
 use m3c_transport::{list_serial_ports, open_transport, BackendKind};
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 const ICON_PNG: &[u8] = include_bytes!("../../assets/openm3c_icon.png");
 const WORDMARK_PNG: &[u8] = include_bytes!("../../assets/openm3c_wordmark.png");
-const APP_VERSION: &str = "1.2.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn app_base_dir() -> PathBuf {
     std::env::current_exe()
@@ -34,16 +35,74 @@ fn app_base_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Per-user data folder (`%APPDATA%\OpenM3C`, `$XDG_CONFIG_HOME/openm3c` or
+/// `~/.config/openm3c`). Falls back to the exe folder if none is available.
+/// Keeping data out of the exe folder means saves work under Program Files.
+fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("OpenM3C"));
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .map(|d| d.join("openm3c"));
+    match base {
+        Some(d) if std::fs::create_dir_all(&d).is_ok() => d,
+        _ => app_base_dir(),
+    }
+}
+
 fn settings_path() -> PathBuf {
-    app_base_dir().join("openm3c_settings.json")
+    app_data_dir().join("openm3c_settings.json")
 }
 
 fn keys_path() -> PathBuf {
-    app_base_dir().join("openm3c_keys.json")
+    app_data_dir().join("openm3c_keys.json")
 }
 
 fn logs_dir() -> PathBuf {
-    app_base_dir().join("logs")
+    app_data_dir().join("logs")
+}
+
+/// Copy settings/keys from the 0.1 location (next to the exe) on first run of
+/// 0.2. The old files are left in place. Returns log messages.
+fn migrate_legacy_files() -> Vec<String> {
+    let mut notes = Vec::new();
+    let old_dir = app_base_dir();
+    if old_dir == app_data_dir() {
+        return notes;
+    }
+    for name in ["openm3c_settings.json", "openm3c_keys.json"] {
+        let old = old_dir.join(name);
+        let new = app_data_dir().join(name);
+        if old.exists() && !new.exists() {
+            match std::fs::copy(&old, &new) {
+                Ok(_) => notes.push(format!("Copied {} to {}", old.display(), new.display())),
+                Err(e) => notes.push(format!("Could not copy {}: {}", old.display(), e)),
+            }
+        }
+    }
+    notes
+}
+
+/// Write via a temporary file and rename, so a crash never leaves a half-written file.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+/// Text for a 4-byte key in logs: hidden unless the user turned key display on.
+fn key_for_log(k: [u8; 4], show: bool) -> String {
+    if show {
+        format_bytes4(k)
+    } else {
+        "** ** ** ** (hidden)".into()
+    }
 }
 
 fn open_folder_in_os(dir: &PathBuf) {
@@ -182,6 +241,9 @@ struct AppSettings {
     add_vin_to_filename: bool,
     add_datetime_to_filename: bool,
     selected_ecu_idx: usize,
+    /// Show 4-byte security keys in logs and CAN traces (off by default).
+    #[serde(default)]
+    show_keys_in_log: bool,
 }
 
 impl AppSettings {
@@ -194,6 +256,7 @@ impl AppSettings {
             add_vin_to_filename: true,
             add_datetime_to_filename: true,
             selected_ecu_idx: 0,
+            show_keys_in_log: false,
         }
     }
 
@@ -208,9 +271,8 @@ impl AppSettings {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(settings_path(), json)
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        write_atomic(&settings_path(), json.as_bytes())
     }
 }
 
@@ -229,20 +291,46 @@ struct KeyStore {
 }
 
 impl KeyStore {
-    fn load_or_default() -> Self {
+    /// Load the key store. A file that cannot be parsed is renamed to
+    /// `openm3c_keys.json.corrupt-<time>` (never overwritten) and a warning returned.
+    fn load_or_default() -> (Self, Option<String>) {
         let p = keys_path();
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            if let Ok(ks) = serde_json::from_str::<Self>(&text) {
-                return ks;
-            }
+        match std::fs::read_to_string(&p) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(ks) => (ks, None),
+                Err(e) => {
+                    let backup = p.with_extension(format!(
+                        "json.corrupt-{}",
+                        chrono::Local::now().format("%Y%m%d_%H%M%S")
+                    ));
+                    let moved = std::fs::rename(&p, &backup);
+                    let msg = match moved {
+                        Ok(()) => format!(
+                            "Key store could not be read ({}). It was moved to {} and an empty store was started. Your old keys are still in that file.",
+                            e,
+                            backup.display()
+                        ),
+                        Err(re) => format!(
+                            "Key store could not be read ({}) or backed up ({}). Fix or move {} before saving keys.",
+                            e,
+                            re,
+                            p.display()
+                        ),
+                    };
+                    (Self::default(), Some(msg))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (
+                Self::default(),
+                Some(format!("Key store {} could not be opened: {}", p.display(), e)),
+            ),
         }
-        Self::default()
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(keys_path(), json)
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        write_atomic(&keys_path(), json.as_bytes())
     }
 
     fn to_seed_map(&self) -> HashMap<[u8; 4], [u8; 4]> {
@@ -403,12 +491,16 @@ enum Cmd {
     SyncKeys {
         known_keys: HashMap<[u8; 4], [u8; 4]>,
         manual_key: Option<[u8; 4]>,
+        show_keys: bool,
     },
     Identify(BackendKind),
     ReadFlash(BackendKind),
     WriteFlash {
         backend: BackendKind,
         image: Vec<u8>,
+        opts: WriteOptions,
+        /// Seed/key stored in the file being written (used to unlock if needed).
+        file_key: Option<SeedKey>,
     },
     ReadDtc(BackendKind),
     ClearDtc(BackendKind),
@@ -438,11 +530,20 @@ enum Evt {
     },
 }
 
+/// A (seed, key) pair as stored at 0x3FE58 / 0x3FE5C.
+type SeedKey = ([u8; 4], [u8; 4]);
+
 struct PendingWrite {
     path_label: String,
     image: Vec<u8>,
     file_vin: String,
     crc_status: String,
+    /// CRC headers that will be rewritten before flashing (user must confirm).
+    crc_fixes: Vec<FixedHeader>,
+    crc_header_count: usize,
+    crc_ack: bool,
+    include_boot: bool,
+    file_key: Option<SeedKey>,
     confirmed: bool,
 }
 
@@ -453,13 +554,24 @@ struct TraceTransport<'a> {
     inner: &'a mut dyn CanTransport,
     etx: Sender<Evt>,
     ctx: egui::Context,
+    show_keys: bool,
 }
 
 impl TraceTransport<'_> {
     fn trace(&self, dir: &str, f: &m3c_core::CanFrame) {
+        // Key frames sent to the ECU: `05 65 k0..k3` (Seed 1), `01 FF k0..k3` (Seed 2)
+        let is_key_frame = dir.starts_with("TX")
+            && ((f.data[0] == 0x05 && f.data[1] == 0x65) || (f.data[0] == 0x01 && f.data[1] == 0xFF));
         let bytes: Vec<String> = f.data[..(f.dlc as usize).min(8)]
             .iter()
-            .map(|b| format!("{:02X}", b))
+            .enumerate()
+            .map(|(i, b)| {
+                if is_key_frame && !self.show_keys && (2..6).contains(&i) {
+                    "**".to_string()
+                } else {
+                    format!("{:02X}", b)
+                }
+            })
             .collect();
         let ts = chrono::Local::now().format("%H:%M:%S%.3f");
         let _ = self.etx.send(Evt::Log(
@@ -500,6 +612,9 @@ impl CanTransport for TraceTransport<'_> {
     fn device_version(&mut self) -> Option<String> {
         self.inner.device_version()
     }
+    fn is_simulator(&self) -> bool {
+        self.inner.is_simulator()
+    }
 }
 
 /// CONNECT with raw CAN tracing; progress is scaled into `0..progress_span`.
@@ -509,11 +624,13 @@ fn connect_traced(
     etx: &Sender<Evt>,
     ctx: &egui::Context,
     progress_span: f32,
+    show_keys: bool,
 ) -> m3c_core::Result<m3c_core::flasher::EcuInfo> {
     let mut traced = TraceTransport {
         inner: t,
         etx: etx.clone(),
         ctx: ctx.clone(),
+        show_keys,
     };
     let etx_p = etx.clone();
     let ctx_p = ctx.clone();
@@ -531,6 +648,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
         let mut transport: Option<Box<dyn CanTransport>> = None;
         let mut active_backend: Option<BackendKind> = None;
         let mut flasher = M3cFlasher::new();
+        let mut show_keys = false;
 
         let send_evt = |etx: &Sender<Evt>, ctx: &egui::Context, ev: Evt| {
             let _ = etx.send(ev);
@@ -607,9 +725,11 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                 Cmd::SyncKeys {
                     known_keys,
                     manual_key,
+                    show_keys: sk,
                 } => {
                     flasher.known_keys = known_keys;
                     flasher.manual_key = manual_key;
+                    show_keys = sk;
                 }
                 Cmd::ReleaseSession => {
                     flasher.release();
@@ -671,7 +791,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                             let mut ok = true;
                             if !flasher.connected {
                                 log(&etx, &ctx, LogLevel::Highlight, "Connecting & unlocking ECU (NB1 security + RAM driver)...");
-                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.15) {
+                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.15, show_keys) {
                                     Ok(info) => {
                                         send_evt(&etx, &ctx, Evt::FlashActive(true));
                                         if let (Some(seed), Some(key)) =
@@ -695,7 +815,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                                     info.cal_id,
                                                     info.vin,
                                                     format_bytes4(seed),
-                                                    format_bytes4(key)
+                                                    key_for_log(key, show_keys)
                                                 ),
                                             );
                                         } else {
@@ -792,15 +912,23 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                     }
                     send_evt(&etx, &ctx, Evt::Busy(false));
                 }
-                Cmd::WriteFlash { backend, image } => {
+                Cmd::WriteFlash {
+                    backend,
+                    image,
+                    opts,
+                    file_key,
+                } => {
                     send_evt(&etx, &ctx, Evt::Busy(true));
                     send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    if let Some((s, k)) = file_key {
+                        flasher.known_keys.entry(s).or_insert(k);
+                    }
                     if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
                         if let Some(ref mut t) = transport {
                             let mut ok = true;
                             if !flasher.connected {
                                 log(&etx, &ctx, LogLevel::Highlight, "Connecting & unlocking ECU (NB1 security + RAM driver)...");
-                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.10) {
+                                match connect_traced(&mut flasher, t.as_mut(), &etx, &ctx, 0.10, show_keys) {
                                     Ok(info) => {
                                         send_evt(&etx, &ctx, Evt::FlashActive(true));
                                         if let (Some(seed), Some(key)) =
@@ -824,7 +952,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                                     info.cal_id,
                                                     info.vin,
                                                     format_bytes4(seed),
-                                                    format_bytes4(key)
+                                                    key_for_log(key, show_keys)
                                                 ),
                                             );
                                         } else {
@@ -859,33 +987,75 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                     &etx,
                                     &ctx,
                                     LogLevel::Highlight,
-                                    "Writing 256 KB flash (Sections 1 & 2) — DO NOT disconnect power!",
+                                    if opts.include_boot_section {
+                                        "Writing 256 KB flash (Sections 1 & 2, incl. boot) — DO NOT disconnect power!"
+                                    } else {
+                                        "Writing flash (Section 1; Section 2/boot only if unchanged) — DO NOT disconnect power!"
+                                    },
                                 );
                                 let etx_p = etx.clone();
                                 let ctx_p = ctx.clone();
-                                match flasher.write_full_flash(t.as_mut(), &image, move |p: FlashProgress| {
-                                    let _ = etx_p.send(Evt::Progress(0.10 + p.fraction() * 0.90));
+                                let write_res = flasher.write_full_flash(t.as_mut(), &image, &opts, move |p: FlashProgress| {
+                                    let _ = etx_p.send(Evt::Progress(0.10 + p.fraction() * 0.55));
                                     ctx_p.request_repaint();
-                                }) {
+                                });
+                                match write_res {
                                     Ok(res) => {
-                                        send_evt(&etx, &ctx, Evt::Progress(1.0));
                                         log(
                                             &etx,
                                             &ctx,
                                             LogLevel::Success,
                                             &format!(
-                                                "Write complete! {} blocks written | VIN {} | CRC-16 {}",
+                                                "Write finished: {} blocks written{} | VIN {} | CRC-16 {}",
                                                 res.blocks_written,
+                                                if res.boot_section_written { " (incl. boot section)" } else { " (boot section unchanged, skipped)" },
                                                 res.vin,
-                                                if res.checksum_fixed { "auto-corrected" } else { "OK" }
+                                                if res.checksum_fixed { "repaired (confirmed by user)" } else { "OK" }
                                             ),
                                         );
-                                        log(
-                                            &etx,
-                                            &ctx,
-                                            LogLevel::Highlight,
-                                            "Turn ignition OFF for 5 seconds, then back ON.",
-                                        );
+                                        // The ECU flashes exactly the CRC-repaired copy; verify against that.
+                                        let mut expected = image.clone();
+                                        let _ = fix_checksums(&mut expected);
+                                        log(&etx, &ctx, LogLevel::Highlight, "Verifying: reading the flash back and comparing...");
+                                        let etx_v = etx.clone();
+                                        let ctx_v = ctx.clone();
+                                        match flasher.verify_flash(t.as_mut(), &expected, move |p: FlashProgress| {
+                                            let _ = etx_v.send(Evt::Progress(0.65 + p.fraction() * 0.35));
+                                            ctx_v.request_repaint();
+                                        }) {
+                                            Ok(rep) if rep.ok() => {
+                                                send_evt(&etx, &ctx, Evt::Progress(1.0));
+                                                log(&etx, &ctx, LogLevel::Success, "Verify OK: ECU flash matches the image byte for byte.");
+                                                log(
+                                                    &etx,
+                                                    &ctx,
+                                                    LogLevel::Highlight,
+                                                    "Turn ignition OFF for 5 seconds, then back ON.",
+                                                );
+                                            }
+                                            Ok(rep) => {
+                                                let msg = format!(
+                                                    "VERIFY FAILED: {} block(s) differ and {} could not be read back (first: 0x{:04X}). Do NOT turn off the ignition. Keep power connected and run Write again.",
+                                                    rep.mismatched_blocks.len(),
+                                                    rep.unreadable_blocks.len(),
+                                                    rep.mismatched_blocks
+                                                        .first()
+                                                        .or(rep.unreadable_blocks.first())
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                );
+                                                log(&etx, &ctx, LogLevel::Error, &msg);
+                                                send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Verify Failed".into(), message: msg });
+                                            }
+                                            Err(e) => {
+                                                let msg = format!(
+                                                    "The write finished but could not be verified: {}. Do NOT turn off the ignition. Try Read to check the ECU, or run Write again.",
+                                                    e
+                                                );
+                                                log(&etx, &ctx, LogLevel::Error, &msg);
+                                                send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Verify Could Not Run".into(), message: msg });
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         let msg = format!("Write failed: {}", e);
@@ -1052,7 +1222,8 @@ impl OpenM3cApp {
         }
         let show_first_run_prompt = !existed && !settings.device_configured;
         let draft_settings = settings.clone();
-        let key_store = KeyStore::load_or_default();
+        let migration_notes = migrate_legacy_files();
+        let (key_store, key_store_warning) = KeyStore::load_or_default();
         let key_input = key_store.active_key.clone();
 
         // Create automatic session log file inside `logs/`
@@ -1115,6 +1286,17 @@ impl OpenM3cApp {
             LogLevel::Info,
             &format!("Session log: {}", log_path.display()),
         );
+        app.push_log(
+            LogLevel::Info,
+            &format!("Data folder: {}", app_data_dir().display()),
+        );
+        for note in migration_notes {
+            app.push_log(LogLevel::Info, &note);
+        }
+        if let Some(w) = key_store_warning {
+            app.push_log(LogLevel::Error, &w);
+            app.error_popup = Some(("Key Store Problem".into(), w));
+        }
         app.push_log(LogLevel::Info, "");
         app.push_log(LogLevel::Info, "Ready...");
         let fam = ECU_FAMILIES[app.settings.selected_ecu_idx];
@@ -1129,11 +1311,9 @@ impl OpenM3cApp {
                 app.key_store.entries.len()
             ),
         );
-        if !app.key_input.is_empty() {
-            app.push_log(
-                LogLevel::Info,
-                &format!("Stored active 4-byte ECU key: {}", app.key_input),
-            );
+        if let Some(k) = parse_bytes4(&app.key_input) {
+            let shown = key_for_log(k, app.settings.show_keys_in_log);
+            app.push_log(LogLevel::Info, &format!("Stored active 4-byte ECU key: {}", shown));
         }
         app.sync_keys_to_worker();
 
@@ -1160,7 +1340,25 @@ impl OpenM3cApp {
         let _ = self.tx.send(Cmd::SyncKeys {
             known_keys,
             manual_key,
+            show_keys: self.settings.show_keys_in_log,
         });
+    }
+
+    /// Save the key store; on failure log it and show a popup. Returns success.
+    fn persist_keys(&mut self) -> bool {
+        match self.key_store.save() {
+            Ok(()) => true,
+            Err(e) => {
+                let msg = format!(
+                    "Could not save the key store to {}: {}. The key is only kept until OpenM3C closes.",
+                    keys_path().display(),
+                    e
+                );
+                self.push_log(LogLevel::Error, &msg);
+                self.error_popup = Some(("Save Key Failed".into(), msg));
+                false
+            }
+        }
     }
 
     fn is_current_key_saved(&self) -> bool {
@@ -1182,8 +1380,7 @@ impl OpenM3cApp {
             self.error_popup = Some(("Invalid 4-Byte Key".into(), msg));
             return;
         };
-        let formatted = format_bytes4(key);
-        self.key_input = formatted.clone();
+        self.key_input = format_bytes4(key);
         let source = self
             .opened_bin
             .as_ref()
@@ -1205,7 +1402,7 @@ impl OpenM3cApp {
                     LogLevel::Success,
                     &format!(
                         "Saved 4-byte ECU key: {}{} -> {}",
-                        formatted,
+                        key_for_log(key, self.settings.show_keys_in_log),
                         seed_note,
                         keys_path().display()
                     ),
@@ -1249,7 +1446,7 @@ impl OpenM3cApp {
             .map(format_bytes4)
             .unwrap_or_else(|| "NOT FOUND".into());
         let key_txt = key
-            .map(format_bytes4)
+            .map(|k| key_for_log(k, self.settings.show_keys_in_log))
             .unwrap_or_else(|| "NOT FOUND".into());
         let status_txt = if mark_bin_unsaved { "UNSAVED" } else { "Saved" };
         self.push_log(
@@ -1304,7 +1501,7 @@ impl OpenM3cApp {
             self.build_read_filename(&ob.cal_id, &ob.vin)
         };
         let data_to_write = ob.data.clone();
-        let ob_seed = ob.seed;
+        let ob_pair = ob.seed.zip(ob.key);
         let ob_vin = ob.vin.clone();
 
         if let Some(save_path) = rfd::FileDialog::new()
@@ -1323,19 +1520,23 @@ impl OpenM3cApp {
                         ob_mut.filename = saved_name.clone();
                         ob_mut.bin_unsaved = false;
                     }
-                    // Also persist the displayed 4-byte key into the software key store
-                    if let Some(k) = parse_bytes4(&self.key_input) {
-                        self.key_input = format_bytes4(k);
-                        self.key_store.upsert(ob_seed, k, &ob_vin, &saved_name);
-                        let _ = self.key_store.save();
-                        self.sync_keys_to_worker();
-                    }
+                    // Store the file's OWN seed/key pair. A key typed into the box
+                    // is never filed under this file's seed (use Save Key for that).
+                    let key_note = match ob_pair {
+                        Some((s, k)) => {
+                            self.key_store.upsert(Some(s), k, &ob_vin, &saved_name);
+                            self.sync_keys_to_worker();
+                            if self.persist_keys() {
+                                " (its seed/key pair was stored in the key store)"
+                            } else {
+                                " (key store NOT saved, see error)"
+                            }
+                        }
+                        None => " (no seed/key found in this file)",
+                    };
                     self.push_log(
                         LogLevel::Success,
-                        &format!(
-                            "Saved 256 KB .bin to: {} (4-byte key stored in software).",
-                            save_path.display()
-                        ),
+                        &format!("Saved 256 KB .bin to: {}{}", save_path.display(), key_note),
                     );
                 }
                 Err(e) => {
@@ -1347,6 +1548,8 @@ impl OpenM3cApp {
         }
     }
 
+    // Entries depend on the target OS, hence push instead of vec![].
+    #[allow(clippy::vec_init_then_push)]
     fn backend_options_for(&self, s: &AppSettings) -> Vec<(&'static str, BackendKind)> {
         #[allow(unused_mut)]
         let mut opts = Vec::new();
@@ -1460,7 +1663,7 @@ impl OpenM3cApp {
                     {
                         self.key_store
                             .upsert(Some(seed), key, &self.active_vin, "Live ECU unlock");
-                        let _ = self.key_store.save();
+                        self.persist_keys();
                         self.sync_keys_to_worker();
                     }
                 }
@@ -1482,7 +1685,7 @@ impl OpenM3cApp {
                                 if let Some(k) = parse_bytes4(&self.key_input) {
                                     self.key_store
                                         .upsert(self.active_seed, k, &vin, &saved_name);
-                                    let _ = self.key_store.save();
+                                    self.persist_keys();
                                     self.sync_keys_to_worker();
                                 }
                                 self.push_log(
@@ -1511,13 +1714,16 @@ impl OpenM3cApp {
     }
 
     fn prompt_write_file(&mut self) {
+        if self.busy {
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Select 256 KB M3C .bin File to Write")
             .add_filter("M3C Flash Binary", &["bin"])
             .pick_file()
         {
             match std::fs::read(&path) {
-                Ok(mut bytes) => {
+                Ok(bytes) => {
                     if bytes.len() != M3C_FLASH_SIZE {
                         let msg = format!(
                             "Wrong file size: {} bytes (expected 262,144 bytes).",
@@ -1528,22 +1734,34 @@ impl OpenM3cApp {
                         return;
                     }
                     let file_vin = extract_bin_vin(&bytes).unwrap_or_else(|| "NOT FOUND".into());
-                    let crc_status = match verify_checksums(&bytes) {
-                        Ok(rep) if rep.all_valid => {
-                            format!("VALID ({} CRC-16/MODBUS headers)", rep.blocks.len())
-                        }
-                        Ok(_) => match fix_checksums(&mut bytes) {
-                            Ok(fixed) => format!(
-                                "AUTO-CORRECTED ({} header(s) updated before flash)",
-                                fixed.fixed_count
-                            ),
-                            Err(e) => {
-                                let msg = format!("Checksum fix failed: {}", e);
-                                self.push_log(LogLevel::Error, &msg);
-                                self.error_popup = Some(("Checksum Error".into(), msg));
-                                return;
+                    // The file is NOT modified here. If its CRCs are wrong, work out
+                    // what the repair would change so the user can confirm it.
+                    let (crc_status, crc_fixes, crc_header_count) = match verify_checksums(&bytes) {
+                        Ok(rep) if rep.all_valid => (
+                            format!("VALID ({} CRC-16/MODBUS headers)", rep.blocks.len()),
+                            Vec::new(),
+                            rep.blocks.len(),
+                        ),
+                        Ok(rep) => {
+                            let mut copy = bytes.clone();
+                            match fix_checksums(&mut copy) {
+                                Ok(fixed) => (
+                                    format!(
+                                        "MISMATCH: {} of {} header(s) will be rewritten before flashing",
+                                        fixed.fixed_count,
+                                        rep.blocks.len()
+                                    ),
+                                    fixed.fixed,
+                                    rep.blocks.len(),
+                                ),
+                                Err(e) => {
+                                    let msg = format!("Checksum repair failed: {}", e);
+                                    self.push_log(LogLevel::Error, &msg);
+                                    self.error_popup = Some(("Checksum Error".into(), msg));
+                                    return;
+                                }
                             }
-                        },
+                        }
                         Err(e) => {
                             let msg = format!("Invalid M3C image: {}", e);
                             self.push_log(LogLevel::Error, &msg);
@@ -1551,22 +1769,108 @@ impl OpenM3cApp {
                             return;
                         }
                     };
-                    let fname = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.load_bin_bytes(fname, bytes.clone(), true);
+                    self.push_log(
+                        LogLevel::Info,
+                        &format!("Selected for write: {} | VIN {} | CRC {}", path.display(), file_vin, crc_status),
+                    );
                     self.pending_write = Some(PendingWrite {
                         path_label: path.display().to_string(),
+                        file_key: extract_bin_seed_key(&bytes),
                         image: bytes,
                         file_vin,
                         crc_status,
+                        crc_fixes,
+                        crc_header_count,
+                        crc_ack: false,
+                        include_boot: false,
                         confirmed: false,
                     });
                 }
                 Err(e) => {
-                    self.push_log(LogLevel::Error, &format!("Could not read file: {}", e));
+                    let msg = format!("Could not read file: {}", e);
+                    self.push_log(LogLevel::Error, &msg);
+                    self.error_popup = Some(("Open Failed".into(), msg));
                 }
+            }
+        }
+    }
+
+    /// "Check / Fix CRC" menu: verify a file and save a repaired copy if needed.
+    fn check_fix_crc_file(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Select 256 KB .bin to Verify / Fix CRC-16/MODBUS")
+            .add_filter("M3C Flash Binary", &["bin"])
+            .pick_file()
+        else {
+            return;
+        };
+        let mut bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("Could not read {}: {}", path.display(), e);
+                self.push_log(LogLevel::Error, &msg);
+                self.error_popup = Some(("Check / Fix CRC".into(), msg));
+                return;
+            }
+        };
+        match verify_checksums(&bytes) {
+            Ok(rep) if rep.all_valid => {
+                self.push_log(
+                    LogLevel::Success,
+                    &format!("CRC-16 OK ({} headers valid): {}", rep.blocks.len(), path.display()),
+                );
+                if rep.blocks.len() != EXPECTED_CRC_HEADERS {
+                    self.push_log(
+                        LogLevel::Error,
+                        &format!(
+                            "Warning: {} CRC headers found; stock M3C images have {}.",
+                            rep.blocks.len(),
+                            EXPECTED_CRC_HEADERS
+                        ),
+                    );
+                }
+            }
+            Ok(_) => match fix_checksums(&mut bytes) {
+                Ok(fixed) => {
+                    for f in &fixed.fixed {
+                        self.push_log(
+                            LogLevel::Info,
+                            &format!(
+                                "  CRC @ 0x{:05X}: {:04X} -> {:04X}",
+                                f.crc_offset, f.old_crc, f.new_crc
+                            ),
+                        );
+                    }
+                    let out_path = path.with_file_name(format!(
+                        "{}_CHK_OK.bin",
+                        path.file_stem().unwrap_or_default().to_string_lossy()
+                    ));
+                    match std::fs::write(&out_path, &bytes) {
+                        Ok(()) => self.push_log(
+                            LogLevel::Success,
+                            &format!(
+                                "Fixed {} header(s) and saved a copy: {} (original unchanged)",
+                                fixed.fixed_count,
+                                out_path.display()
+                            ),
+                        ),
+                        Err(e) => {
+                            let msg = format!("Could not save {}: {}", out_path.display(), e);
+                            self.push_log(LogLevel::Error, &msg);
+                            self.error_popup = Some(("Check / Fix CRC".into(), msg));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("CRC repair failed: {}", e);
+                    self.push_log(LogLevel::Error, &msg);
+                    self.error_popup = Some(("Check / Fix CRC".into(), msg));
+                }
+            },
+            Err(e) => {
+                let msg = e.to_string();
+                self.push_log(LogLevel::Error, &msg);
+                self.error_popup = Some(("Check / Fix CRC".into(), msg));
             }
         }
     }
@@ -1963,48 +2267,8 @@ impl eframe::App for OpenM3cApp {
                         self.prompt_open_bin();
                     }
 
-                    if menu_btn(ui, "Check / Fix CRC").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Select 256 KB .bin to Verify / Fix CRC-16/MODBUS")
-                            .add_filter("M3C Flash Binary", &["bin"])
-                            .pick_file()
-                        {
-                            if let Ok(mut bytes) = std::fs::read(&path) {
-                                match verify_checksums(&bytes) {
-                                    Ok(rep) if rep.all_valid => {
-                                        self.push_log(
-                                            LogLevel::Success,
-                                            &format!(
-                                                "CRC-16 OK ({} headers valid): {}",
-                                                rep.blocks.len(),
-                                                path.display()
-                                            ),
-                                        );
-                                    }
-                                    Ok(_) => {
-                                        if let Ok(fixed) = fix_checksums(&mut bytes) {
-                                            let out_path = path.with_file_name(format!(
-                                                "{}_CHK_OK.bin",
-                                                path.file_stem()
-                                                    .unwrap_or_default()
-                                                    .to_string_lossy()
-                                            ));
-                                            if std::fs::write(&out_path, &bytes).is_ok() {
-                                                self.push_log(
-                                                    LogLevel::Success,
-                                                    &format!(
-                                                        "Fixed {} header(s) and saved: {}",
-                                                        fixed.fixed_count,
-                                                        out_path.display()
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => self.push_log(LogLevel::Error, &e.to_string()),
-                                }
-                            }
-                        }
+                    if menu_btn(ui, "Check / Fix CRC").clicked() && !self.busy {
+                        self.check_fix_crc_file();
                     }
 
                     if self.flash_active && !self.busy && menu_btn(ui, "Release ECU").clicked() {
@@ -2527,6 +2791,10 @@ impl eframe::App for OpenM3cApp {
                         &mut self.draft_settings.add_datetime_to_filename,
                         "Filename: Add date/time to filename",
                     );
+                    ui.checkbox(
+                        &mut self.draft_settings.show_keys_in_log,
+                        "Show 4-byte ECU keys in logs and CAN traces (keep off before sharing logs)",
+                    );
 
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -2544,6 +2812,7 @@ impl eframe::App for OpenM3cApp {
             if apply_clicked {
                 self.draft_settings.device_configured = true;
                 self.settings = self.draft_settings.clone();
+                self.sync_keys_to_worker();
                 match self.settings.save() {
                     Ok(()) => {
                         let (lbl, _) = self.selected_backend();
@@ -2584,8 +2853,8 @@ impl eframe::App for OpenM3cApp {
                     ui.label(RichText::new("Recommended Workflow").strong());
                     ui.label("1. Click 'Identify' to verify communication (safe, read-only).");
                     ui.label("2. Click 'Read' to save a full 256 KB stock backup before modifying anything.");
-                    ui.label("3. Edit your .bin in TunerPro (CRC-16/MODBUS is verified & auto-fixed on Write).");
-                    ui.label("4. Connect a stable 12V+ battery charger before clicking 'Write'.");
+                    ui.label("3. Edit your .bin in TunerPro (on Write, any CRC-16 repair is shown for you to confirm).");
+                    ui.label("4. Connect a stable 12V+ battery charger before clicking 'Write' (writes are refused below 12.0 V).");
                     ui.label("5. After finishing, cycle ignition OFF for 5s, then ON.");
                     ui.add_space(8.0);
                     ui.label(RichText::new("Logs & Settings").strong());
@@ -2602,38 +2871,102 @@ impl eframe::App for OpenM3cApp {
         }
 
         // Write Confirmation Modal
-        let mut start_write: Option<Vec<u8>> = None;
+        let mut start_write: Option<(Vec<u8>, WriteOptions, Option<SeedKey>)> = None;
         let mut cancel_write = false;
+        let busy = self.busy;
+        let vbatt = self.vbatt;
+        let min_v = DEFAULT_MIN_VBATT_MV as f32 / 1000.0;
         if let Some(ref mut pw) = self.pending_write {
+            let red = Color32::from_rgb(195, 30, 25);
             egui::Window::new("⚠ Confirm ECU Flash Write (256 KB)")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_min_width(430.0);
+                    ui.set_min_width(460.0);
                     ui.label(format!("File: {}", pw.path_label));
                     ui.label(format!("File VIN: {}", pw.file_vin));
                     ui.label(format!("Checksum: {}", pw.crc_status));
+                    if pw.crc_header_count != EXPECTED_CRC_HEADERS {
+                        ui.label(
+                            RichText::new(format!(
+                                "Warning: {} CRC header(s) found; stock M3C images have {}. Check this file came from an M3C ECU.",
+                                pw.crc_header_count, EXPECTED_CRC_HEADERS
+                            ))
+                            .color(red),
+                        );
+                    }
+                    if !pw.crc_fixes.is_empty() {
+                        ui.add_space(4.0);
+                        for f in &pw.crc_fixes {
+                            ui.monospace(format!(
+                                "  CRC @ 0x{:05X}: {:04X} -> {:04X}",
+                                f.crc_offset, f.old_crc, f.new_crc
+                            ));
+                        }
+                        ui.checkbox(
+                            &mut pw.crc_ack,
+                            "I edited this file on purpose and want these checksums rewritten. (A file that was not edited should not have bad checksums: it may be damaged.)",
+                        );
+                    }
+                    ui.add_space(6.0);
+                    match vbatt {
+                        Some(v) if v < min_v => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Supply voltage {:.1} V is below {:.1} V: the write will be refused. Connect a charger.",
+                                    v, min_v
+                                ))
+                                .color(red)
+                                .strong(),
+                            );
+                        }
+                        Some(v) => {
+                            ui.label(format!("Supply voltage: {:.1} V", v));
+                        }
+                        None => {
+                            ui.label("Supply voltage: not reported by this adapter — check it yourself.");
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut pw.include_boot,
+                        "Include boot section (Section 2). Leave off unless your file changes it.",
+                    );
+                    if pw.include_boot {
+                        ui.label(
+                            RichText::new(
+                                "Section 2 holds the boot code. If power or USB drops while it is being rewritten, only a BDM programmer can recover the ECU.",
+                            )
+                            .color(red),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Section 2 will be compared with the ECU first and skipped if unchanged.")
+                                .size(11.5),
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Keep a stable 12V+ charger/bench supply connected (~60–90s write). Do NOT interrupt power or unplug USB!",
+                            "Keep a stable 12V+ charger/bench supply connected. The write is followed by a full read-back to verify it. Do NOT interrupt power or unplug USB!",
                         )
-                        .color(Color32::from_rgb(195, 30, 25)),
+                        .color(red),
                     );
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut pw.confirmed,
-                        "I confirm stable 12V+ power and want to write this 256 KB image to the ECU.",
+                        "I confirm stable 12V+ power and want to write this image to the ECU.",
                     );
                     ui.add_space(8.0);
+                    let can_start = pw.confirmed && (pw.crc_fixes.is_empty() || pw.crc_ack) && !busy;
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             cancel_write = true;
                         }
                         if ui
                             .add_enabled(
-                                pw.confirmed,
+                                can_start,
                                 egui::Button::new(
                                     RichText::new("Start Flash")
                                         .color(Color32::from_rgb(200, 30, 25))
@@ -2642,18 +2975,30 @@ impl eframe::App for OpenM3cApp {
                             )
                             .clicked()
                         {
-                            start_write = Some(pw.image.clone());
+                            let opts = WriteOptions {
+                                include_boot_section: pw.include_boot,
+                                ..WriteOptions::default()
+                            };
+                            start_write = Some((pw.image.clone(), opts, pw.file_key));
                             cancel_write = true;
+                        }
+                        if busy {
+                            ui.label("Waiting for the current operation to finish...");
                         }
                     });
                 });
         }
-        if let Some(img) = start_write {
+        if let Some((img, opts, file_key)) = start_write {
             let (_, backend) = self.selected_backend();
             // Mark busy now (not when the worker's Busy event arrives) so the
             // buttons and the close-guard are locked from the first frame.
             self.busy = true;
-            let _ = self.tx.send(Cmd::WriteFlash { backend, image: img });
+            let _ = self.tx.send(Cmd::WriteFlash {
+                backend,
+                image: img,
+                opts,
+                file_key,
+            });
         }
         if cancel_write {
             self.pending_write = None;

@@ -19,6 +19,18 @@ const CRC16_INIT: u16 = 0xFFFF;
 const M3C_PAGE: usize = 0x4000;
 const MAX_RANGES_PER_RECORD: usize = 16;
 
+/// Number of CRC descriptor headers found in every known stock M3C image.
+/// A different count is not an error, but the UI warns about it.
+pub const EXPECTED_CRC_HEADERS: usize = 4;
+
+/// One stored CRC that [`fix_checksums`] rewrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedHeader {
+    pub crc_offset: usize,
+    pub old_crc: u16,
+    pub new_crc: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChecksumBlock {
     /// Offset of the 2-byte stored CRC (4 bytes after the `FF FF FF FF` marker).
@@ -40,6 +52,8 @@ pub struct ChecksumReport {
     pub blocks: Vec<ChecksumBlock>,
     pub all_valid: bool,
     pub fixed_count: usize,
+    /// Every stored CRC that was rewritten, in the order it was patched.
+    pub fixed: Vec<FixedHeader>,
 }
 
 /// Update a running CRC-16/MODBUS state with `data`.
@@ -97,7 +111,7 @@ fn parse_descriptor(buf: &[u8], i: usize) -> Option<ChecksumBlock> {
     }
     let stored_crc = read_be_u16(buf, i);
     let count = read_be_u16(buf, i + 2) as usize;
-    if count < 1 || count > MAX_RANGES_PER_RECORD {
+    if !(1..=MAX_RANGES_PER_RECORD).contains(&count) {
         return None;
     }
     if i + 4 + count * 8 > buf.len() {
@@ -167,12 +181,13 @@ pub fn verify_checksums(buf: &[u8]) -> Result<ChecksumReport> {
         blocks,
         all_valid,
         fixed_count: 0,
+        fixed: Vec::new(),
     })
 }
 
 /// Verify and repair all M3C CRC-16/MODBUS descriptor headers in-place.
 pub fn fix_checksums(buf: &mut [u8]) -> Result<ChecksumReport> {
-    let mut fixed = 0usize;
+    let mut fixed: Vec<FixedHeader> = Vec::new();
 
     // Two passes in case any outer descriptor covers an inner descriptor's CRC.
     for _pass in 0..2 {
@@ -181,19 +196,25 @@ pub fn fix_checksums(buf: &mut [u8]) -> Result<ChecksumReport> {
             return Ok(ChecksumReport {
                 blocks: report.blocks,
                 all_valid: true,
-                fixed_count: fixed,
+                fixed_count: fixed.len(),
+                fixed,
             });
         }
         for blk in &report.blocks {
             if !blk.is_valid() {
                 write_be_u16(buf, blk.crc_offset, blk.computed_crc);
-                fixed += 1;
+                fixed.push(FixedHeader {
+                    crc_offset: blk.crc_offset,
+                    old_crc: blk.stored_crc,
+                    new_crc: blk.computed_crc,
+                });
             }
         }
     }
 
     let mut final_report = verify_checksums(buf)?;
-    final_report.fixed_count = fixed;
+    final_report.fixed_count = fixed.len();
+    final_report.fixed = fixed;
     if !final_report.all_valid {
         return Err(M3cError::Checksum(
             "Checksum re-verification failed after patching".to_string(),
@@ -209,6 +230,29 @@ mod tests {
     #[test]
     fn crc16_modbus_standard_vector() {
         assert_eq!(crc16_modbus(b"123456789"), 0x4B37);
+    }
+
+    #[test]
+    fn synthetic_descriptor_verify_and_fix_reports_changes() {
+        let mut img = crate::sample::synthetic_image();
+        let rep = verify_checksums(&img).unwrap();
+        assert_eq!(rep.blocks.len(), 1);
+        assert!(rep.all_valid);
+
+        let good = read_be_u16(&img, 0x104);
+        img[0x10] ^= 0xFF;
+        assert!(!verify_checksums(&img).unwrap().all_valid);
+        let fixed = fix_checksums(&mut img).unwrap();
+        assert!(fixed.all_valid);
+        assert_eq!(fixed.fixed_count, 1);
+        assert_eq!(fixed.fixed[0].crc_offset, 0x104);
+        assert_eq!(fixed.fixed[0].old_crc, good);
+        assert_eq!(fixed.fixed[0].new_crc, read_be_u16(&img, 0x104));
+    }
+
+    #[test]
+    fn rejects_wrong_size() {
+        assert!(verify_checksums(&[0u8; 100]).is_err());
     }
 
     #[test]

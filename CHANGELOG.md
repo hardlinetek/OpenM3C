@@ -1,0 +1,32 @@
+# Changelog
+
+## 0.2.0
+
+Safety release. Nothing here changes the CAN protocol that was ported from M3C-Flasher; it adds checks around it. These changes are tested against the offline simulator only and still need testing on a real ECU with a BDM programmer at hand.
+
+### Write safety
+- After a write, the whole flash is read back and compared with the image. A mismatch shows a "Flash Verify Failed" warning with the first bad block.
+- Section 2 (pages `0x7E`/`0x7F`, system and boot code) is no longer erased by default. It is read and compared first: skipped if unchanged, refused if changed unless **Include boot section** is ticked.
+- Writes are refused below 12.0 V when the adapter reports supply voltage.
+- Checksum repair is no longer silent. The write dialog lists every CRC header that would change (offset, old, new) and requires a confirmation. It also warns when a file does not have the 4 headers a stock image has.
+- Start Flash is disabled while another operation is running.
+- A retried block read now waits 100 ms and clears the receive buffer, so late frames from the timed-out attempt cannot shift the data.
+
+### Unlock
+- A real ECU is never put into flash mode when no key is available, and the simulator's made-up key formula is never sent to a real ECU.
+- The reply to the Seed 2 key is now checked; an explicit negative reply (`0x7F`) fails the connect.
+- Error messages no longer contain the key that was tried.
+
+### Key store
+- Settings, keys and logs moved to a per-user data folder (`%APPDATA%\OpenM3C`, `~/.config/openm3c`). 0.1 files are copied over on first start.
+- The key store is written atomically (temp file + rename). Save errors are shown instead of ignored.
+- An unreadable key store is renamed to `openm3c_keys.json.corrupt-<date>` and reported, instead of being silently replaced.
+- **Save .bin** stores the file's own seed/key pair, never a key typed into the box.
+- Choosing a file to write no longer replaces the key box or the opened `.bin`.
+- Keys are hidden in logs and CAN traces by default (Settings → Show 4-byte ECU keys).
+
+### Other
+- Check / Fix CRC reports read, repair and save errors, lists the changed headers, and is disabled while busy.
+- The window title shows the crate version (was hard-coded `1.2.0`).
+- CI: GitHub Actions builds and tests on 32-bit Windows and Linux, with `clippy -D warnings`.
+- Simulator now checks the key stored in its image for both seeds, and can inject a corrupted block, low voltage, or behave like a real ECU, for tests.
