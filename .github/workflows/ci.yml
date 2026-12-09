@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-x86:
+    name: Windows (32-bit, J2534)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --target i686-pc-windows-msvc --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --target i686-pc-windows-msvc
+      - name: Build release
+        run: cargo build --release --target i686-pc-windows-msvc --bin OpenM3C
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenM3C-windows-x86
+          path: target/i686-pc-windows-msvc/release/OpenM3C.exe
