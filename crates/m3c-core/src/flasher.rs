@@ -74,10 +74,23 @@ pub fn parse_bytes4(s: &str) -> Option<[u8; 4]> {
 /// Information read from the ECU via KWP service `0x1A`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EcuInfo {
+    /// `1A 90`: VIN.
     pub vin: String,
+    /// `1A 84`: software (calibration) number, e.g. `KM557EU2125101`.
     pub cal_id: String,
+    /// `1A 86`: flash date (BCD).
     pub date: String,
+    /// `1A 95`: part number, e.g. `QH251010`.
     pub version: String,
+    /// `1A 93`: hardware number, e.g. `A2C39349401`.
+    #[serde(default)]
+    pub hardware: String,
+    /// `1A 92`: supplier number.
+    #[serde(default)]
+    pub supplier: String,
+    /// `1A 8C`: ECU serial number.
+    #[serde(default)]
+    pub serial: String,
 }
 
 /// Progress update emitted during connect / read / write operations.
@@ -350,6 +363,33 @@ impl M3cFlasher {
             .collect()
     }
 
+    /// Text of an ID field: printable ASCII only (drops `FF`/`00` padding),
+    /// cut at the `-` fill the ECU stores after number fields.
+    fn clean_id_text(buf: &[u8]) -> String {
+        if buf.len() <= 2 {
+            return String::new();
+        }
+        let s: String = buf[2..]
+            .iter()
+            .filter(|b| b.is_ascii_graphic())
+            .map(|&b| b as char)
+            .collect();
+        // Number fields are padded with '-' (e.g. `A2C39349401-----`)
+        s.split('-').next().unwrap_or_default().to_string()
+    }
+
+    /// Read an optional ID field. `Ok(None)` when the ECU does not answer or
+    /// answers negatively (`7F 1A xx`); transport errors are returned.
+    fn read_optional_id(transport: &mut dyn CanTransport, ident: u8) -> Result<Option<Vec<u8>>> {
+        let _ = transport.clear_rx();
+        match Self::read_ecu_id_raw(transport, ident) {
+            Ok(buf) if buf.len() >= 2 && buf[0] == 0x5A && buf[1] == ident => Ok(Some(buf)),
+            Ok(_) => Ok(None),
+            Err(M3cError::NoResponse(_)) | Err(M3cError::Protocol(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn decode_bcd_date(buf: &[u8]) -> String {
         if buf.len() < 5 {
             return "??.??.??".to_string();
@@ -371,18 +411,37 @@ impl M3cFlasher {
             )));
         }
 
+        // Identifier map, from the stock firmware's `1A` handler table
+        // (KWP_1A_ReadECUId @ 0x7F1734): 90 VIN, 84 software number,
+        // 93 hardware number, 92 supplier number, 95 part number,
+        // 8C serial number, 86 flash date.
         let vin = Self::decode_id_text(&Self::read_ecu_id_raw(transport, 0x90)?);
-        let cal_id = Self::decode_id_text(&Self::read_ecu_id_raw(transport, 0x93)?);
-        let date = Self::read_ecu_id_raw(transport, 0x86)
+        let text = |t: &mut dyn CanTransport, id: u8| -> Result<String> {
+            Ok(Self::read_optional_id(t, id)?
+                .map(|b| Self::clean_id_text(&b))
+                .unwrap_or_default())
+        };
+        let hardware = text(transport, 0x93)?;
+        let mut cal_id = text(transport, 0x84)?;
+        if cal_id.is_empty() {
+            // Older behaviour: 0.1/0.2.0 named files after the `1A 93` text.
+            cal_id = hardware.clone();
+        }
+        let supplier = text(transport, 0x92)?;
+        let version = text(transport, 0x95)?;
+        let serial = text(transport, 0x8C)?;
+        let date = Self::read_optional_id(transport, 0x86)?
             .map(|b| Self::decode_bcd_date(&b))
-            .unwrap_or_else(|_| "??.??.??".into());
-        let version = Self::decode_id_text(&Self::read_ecu_id_raw(transport, 0x95)?);
+            .unwrap_or_else(|| "??.??.??".into());
 
         Ok(EcuInfo {
             vin,
             cal_id,
             date,
             version,
+            hardware,
+            supplier,
+            serial,
         })
     }
 

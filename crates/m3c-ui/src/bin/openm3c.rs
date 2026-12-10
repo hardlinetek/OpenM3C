@@ -148,17 +148,117 @@ fn total_ram_mb() -> Option<u64> {
     None
 }
 
-fn host_cpu_label() -> String {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER") {
-        let trimmed = id.trim();
-        if !trimmed.is_empty() {
-            return format!("{} ({} logical cores)", trimmed, cores);
-        }
+/// Read a string value from HKEY_LOCAL_MACHINE (64-bit view).
+#[cfg(target_os = "windows")]
+fn reg_read_hklm(subkey: &str, value: &str) -> Option<String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut core::ffi::c_void,
+            len: *mut u32,
+        ) -> i32;
     }
-    format!("{} ({} logical cores)", std::env::consts::ARCH, cores)
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x2;
+    const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+    let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (k, v) = (wide(subkey), wide(value));
+    let mut buf = [0u16; 256];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            k.as_ptr(),
+            v.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let chars = (len as usize / 2).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..chars]);
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn reg_read_hklm(_subkey: &str, _value: &str) -> Option<String> {
+    None
+}
+
+/// CPU model name, e.g. `Intel(R) Core(TM) i5 CPU 750 @ 2.67GHz`.
+fn host_cpu_label() -> String {
+    if let Some(name) = reg_read_hklm(
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    ) {
+        return name.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| std::env::consts::ARCH.to_string())
+}
+
+/// Windows 11 still reports "Windows 10" as its product name; builds from
+/// 22000 on are Windows 11.
+fn fix_windows_product_name(product: &str, build: Option<u32>) -> String {
+    if build.is_some_and(|b| b >= 22000) && product.starts_with("Windows 10") {
+        product.replacen("Windows 10", "Windows 11", 1)
+    } else {
+        product.to_string()
+    }
+}
+
+/// OS name, e.g. `Microsoft Windows 10 Pro (64bit)`.
+fn host_os_label() -> String {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let bits = if cfg!(target_pointer_width = "64") || std::env::var_os("PROCESSOR_ARCHITEW6432").is_some() {
+        "64bit"
+    } else {
+        "32bit"
+    };
+    match reg_read_hklm(KEY, "ProductName") {
+        Some(product) => {
+            let build = reg_read_hklm(KEY, "CurrentBuildNumber").and_then(|b| b.parse().ok());
+            format!("Microsoft {} ({})", fix_windows_product_name(&product, build), bits)
+        }
+        None => format!("{} ({})", std::env::consts::OS, bits),
+    }
+}
+
+/// The ECU identification block shown by Identify, one line per field.
+fn ecu_info_lines(info: &m3c_core::flasher::EcuInfo) -> Vec<String> {
+    let row = |label: &str, value: &str| {
+        let value = if value.is_empty() { "n/a" } else { value };
+        format!("  {:<18}{}", label, value)
+    };
+    vec![
+        row("Software number:", &info.cal_id),
+        row("Hardware number:", &info.hardware),
+        row("Supplier number:", &info.supplier),
+        row("Part number:", &info.version),
+        row("VIN:", &info.vin),
+        row("Serial number:", &info.serial),
+        row("Flash date:", &info.date),
+    ]
+}
+
+/// Adapter version lines from a `FW: a | DLL: b | API: c` string.
+fn adapter_version_lines(version: &str) -> Vec<String> {
+    let mut parts: Vec<String> = version
+        .split(" | ")
+        .map(|p| p.trim().replacen("FW:", "Firmware:", 1))
+        .collect();
+    // Same order as other tools print them: API, DLL, Firmware
+    parts.reverse();
+    parts
 }
 
 fn load_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
@@ -498,6 +598,8 @@ enum LogLevel {
     Highlight,
     Success,
     Error,
+    /// Aligned data rows (ECU identification): monospace, highlight colour.
+    Data,
 }
 
 #[derive(Debug, Clone)]
@@ -685,6 +787,25 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
             send_evt(etx, ctx, Evt::Log(level, format!("[{}]: {}", ts, msg)));
         };
 
+        // Battery voltage, device and adapter versions, as shown before Identify.
+        let log_adapter = |t: &mut dyn CanTransport,
+                           device: &str,
+                           etx: &Sender<Evt>,
+                           ctx: &egui::Context| {
+            let vb = t.read_vbatt_mv().map(|m| m as f32 / 1000.0);
+            send_evt(etx, ctx, Evt::Vbatt(vb));
+            match vb {
+                Some(v) => log(etx, ctx, LogLevel::Highlight, &format!("Battery voltage: {:.2}V", v)),
+                None => log(etx, ctx, LogLevel::Highlight, "Battery voltage: not reported by this adapter"),
+            }
+            log(etx, ctx, LogLevel::Highlight, &format!("Current device: {}", device));
+            if let Some(ver) = t.device_version() {
+                for line in adapter_version_lines(&ver) {
+                    log(etx, ctx, LogLevel::Highlight, &line);
+                }
+            }
+        };
+
         let ensure_open = |transport: &mut Option<Box<dyn CanTransport>>,
                            active_backend: &mut Option<BackendKind>,
                            flasher: &mut M3cFlasher,
@@ -716,14 +837,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
             log(etx, ctx, LogLevel::Info, &format!("Opening {}...", want.display_name()));
             match open_transport(want, sim_bin) {
                 Ok(mut t) => {
-                    if let Some(ver) = t.device_version() {
-                        log(etx, ctx, LogLevel::Info, &format!("Adapter version: {}", ver));
-                    }
-                    let vb = t.read_vbatt_mv().map(|m| m as f32 / 1000.0);
-                    send_evt(etx, ctx, Evt::Vbatt(vb));
-                    if let Some(v) = vb {
-                        log(etx, ctx, LogLevel::Info, &format!("Battery voltage: {:.2} V", v));
-                    }
+                    log_adapter(t.as_mut(), &want.display_name(), etx, ctx);
                     *transport = Some(t);
                     *active_backend = Some(want.clone());
                     true
@@ -772,36 +886,45 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                 Cmd::Identify(backend) => {
                     send_evt(&etx, &ctx, Evt::Busy(true));
                     send_evt(&etx, &ctx, Evt::Progress(0.0));
+                    let print_info = |info: &m3c_core::flasher::EcuInfo| {
+                        send_evt(&etx, &ctx, Evt::Log(LogLevel::Info, String::new()));
+                        for line in ecu_info_lines(info) {
+                            send_evt(&etx, &ctx, Evt::Log(LogLevel::Data, line));
+                        }
+                        send_evt(&etx, &ctx, Evt::Log(LogLevel::Info, String::new()));
+                    };
                     if flasher.connected {
-                        let info = &flasher.ecu_info;
-                        log(&etx, &ctx, LogLevel::Highlight, "ECU Identification (cached from flash session):");
-                        log(&etx, &ctx, LogLevel::Info, &format!("  VIN:         {}", info.vin));
-                        log(&etx, &ctx, LogLevel::Info, &format!("  Calibration: {}", info.cal_id));
-                        log(&etx, &ctx, LogLevel::Info, &format!("  Flash Date:  {}", info.date));
-                        log(&etx, &ctx, LogLevel::Info, &format!("  Part / Boot: {}", info.version));
-                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
-                        log(&etx, &ctx, LogLevel::Highlight, "Identifying ECU (KWP 0x1A)...");
-                        if let Some(ref mut t) = transport {
-                            match M3cFlasher::read_info_only(t.as_mut()) {
-                                Ok(info) => {
-                                    log(&etx, &ctx, LogLevel::Success, "Identification OK!");
-                                    log(&etx, &ctx, LogLevel::Info, &format!("  VIN:         {}", info.vin));
-                                    log(&etx, &ctx, LogLevel::Info, &format!("  Calibration: {}", info.cal_id));
-                                    log(&etx, &ctx, LogLevel::Info, &format!("  Flash Date:  {}", info.date));
-                                    log(&etx, &ctx, LogLevel::Info, &format!("  Part / Boot: {}", info.version));
-                                    send_evt(&etx, &ctx, Evt::Progress(1.0));
+                        log(&etx, &ctx, LogLevel::Highlight, "ECU identification (read when this flash session started):");
+                        print_info(&flasher.ecu_info);
+                    } else {
+                        let was_open = transport.is_some() && active_backend.as_ref() == Some(&backend);
+                        if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
+                            if let Some(ref mut t) = transport {
+                                if was_open {
+                                    // ensure_open only prints this when it opens the adapter
+                                    log_adapter(t.as_mut(), &backend.display_name(), &etx, &ctx);
                                 }
-                                Err(e) => {
-                                    let msg = format!("Identify failed: {}", e);
-                                    log(&etx, &ctx, LogLevel::Error, &msg);
-                                    send_evt(
-                                        &etx,
-                                        &ctx,
-                                        Evt::ErrorPopup {
-                                            title: "Identify Failed".into(),
-                                            message: msg,
-                                        },
-                                    );
+                                log(&etx, &ctx, LogLevel::Info, "Identifying ECU...");
+                                log(&etx, &ctx, LogLevel::Info, "Starting session...");
+                                log(&etx, &ctx, LogLevel::Info, "Reading id...");
+                                match M3cFlasher::read_info_only(t.as_mut()) {
+                                    Ok(info) => {
+                                        print_info(&info);
+                                        log(&etx, &ctx, LogLevel::Success, "Success!");
+                                        send_evt(&etx, &ctx, Evt::Progress(1.0));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("Identify failed: {}", e);
+                                        log(&etx, &ctx, LogLevel::Error, &msg);
+                                        send_evt(
+                                            &etx,
+                                            &ctx,
+                                            Evt::ErrorPopup {
+                                                title: "Identify Failed".into(),
+                                                message: msg,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1289,20 +1412,15 @@ impl OpenM3cApp {
             info_popup: None,
         };
 
-        let arch = if cfg!(target_pointer_width = "32") {
-            "32-bit x86 (op20pt32.dll compatible)"
-        } else {
-            "64-bit"
-        };
         let ram_str = total_ram_mb()
-            .map(|mb| format!("{} MB", mb))
+            .map(|mb| format!("{}MB", mb))
             .unwrap_or_else(|| "Unknown".into());
 
         app.push_log(LogLevel::Highlight, "OpenM3C started!");
         app.push_log(LogLevel::Info, &format!("Current version: {}", APP_VERSION));
         app.push_log(LogLevel::Info, "");
         app.push_log(LogLevel::Info, &format!("CPU: {}", host_cpu_label()));
-        app.push_log(LogLevel::Info, &format!("OS: {} ({})", std::env::consts::OS, arch));
+        app.push_log(LogLevel::Info, &format!("OS: {}", host_os_label()));
         app.push_log(LogLevel::Info, &format!("RAM: {}", ram_str));
         app.push_log(
             LogLevel::Info,
@@ -2688,12 +2806,17 @@ impl eframe::App for OpenM3cApp {
                                                     LogLevel::Error => {
                                                         Color32::from_rgb(205, 30, 25)
                                                     }
+                                                    LogLevel::Data => {
+                                                        Color32::from_rgb(20, 50, 215)
+                                                    }
                                                 };
-                                                ui.label(
-                                                    RichText::new(&line.text)
-                                                        .size(12.5)
-                                                        .color(col),
-                                                );
+                                                let mut text = RichText::new(&line.text)
+                                                    .size(12.5)
+                                                    .color(col);
+                                                if line.level == LogLevel::Data {
+                                                    text = text.monospace();
+                                                }
+                                                ui.label(text);
                                             }
                                         });
                                 });
@@ -3140,6 +3263,41 @@ mod tests {
     fn crc_check_rejects_wrong_size() {
         let mut small = vec![0u8; 1000];
         assert!(crc_check(&mut small).is_err());
+    }
+
+    #[test]
+    fn ecu_info_block_lists_every_field() {
+        let info = m3c_core::flasher::EcuInfo {
+            vin: "VBK0000000M000001".into(),
+            cal_id: "KM557EU2125101".into(),
+            date: "15.04.21".into(),
+            version: "QH251010".into(),
+            hardware: "A2C00000001".into(),
+            supplier: String::new(),
+            serial: "0000000001".into(),
+        };
+        let lines = ecu_info_lines(&info);
+        assert_eq!(lines[0], "  Software number:  KM557EU2125101");
+        assert_eq!(lines[1], "  Hardware number:  A2C00000001");
+        assert_eq!(lines[2], "  Supplier number:  n/a");
+        assert_eq!(lines[3], "  Part number:      QH251010");
+        assert_eq!(lines[4], "  VIN:              VBK0000000M000001");
+        assert_eq!(lines[5], "  Serial number:    0000000001");
+    }
+
+    #[test]
+    fn adapter_versions_are_split_and_ordered() {
+        assert_eq!(
+            adapter_version_lines("FW: 1.17.4877 | DLL: 1.02.4791 Jun  2 2016 | API: 04.04"),
+            vec!["API: 04.04", "DLL: 1.02.4791 Jun  2 2016", "Firmware: 1.17.4877"]
+        );
+    }
+
+    #[test]
+    fn windows_11_product_name_is_corrected() {
+        assert_eq!(fix_windows_product_name("Windows 10 Pro", Some(26300)), "Windows 11 Pro");
+        assert_eq!(fix_windows_product_name("Windows 10 Pro", Some(19045)), "Windows 10 Pro");
+        assert_eq!(fix_windows_product_name("Windows 10 Pro", None), "Windows 10 Pro");
     }
 
     #[test]

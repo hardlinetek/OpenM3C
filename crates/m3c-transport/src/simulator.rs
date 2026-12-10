@@ -89,6 +89,17 @@ impl M3cSimulator {
         }
     }
 
+    /// `len` bytes of an ID field from the flash image, or `fallback` when
+    /// the image has no printable text there (e.g. the synthetic image).
+    fn id_field(&self, offset: usize, len: usize, fallback: &[u8]) -> Vec<u8> {
+        let slice = &self.flash[offset..offset + len];
+        if slice.iter().all(|b| b.is_ascii_graphic()) {
+            slice.to_vec()
+        } else {
+            fallback.to_vec()
+        }
+    }
+
     /// Current simulated flash contents.
     pub fn flash(&self) -> &[u8] {
         &self.flash
@@ -297,10 +308,23 @@ impl M3cSimulator {
                 let mut rep = vec![0x5A, req[1]];
                 match req[1] {
                     0x90 => rep.extend_from_slice(self.vin.as_bytes()),
-                    0x93 => rep.extend_from_slice(self.cal_id.as_bytes()),
+                    // Same framing as the stock firmware's 1A table
+                    0x84 => {
+                        rep.extend_from_slice(&[0xFF, 0xFF, 0xFF]);
+                        let mut sw = self.cal_id.as_bytes().to_vec();
+                        sw.resize(16, 0x00);
+                        rep.extend_from_slice(&sw);
+                    }
+                    0x93 => rep.extend_from_slice(&self.id_field(0x3EE70, 16, b"A2C00000001-----")),
+                    0x92 => rep.extend_from_slice(&self.id_field(0x3FE28, 17, b"A2C0000000201---1")),
+                    0x8C => rep.extend_from_slice(&self.id_field(0x3EE60, 12, b"0000000001--")),
                     0x86 => rep.extend_from_slice(&[0x15, 0x04, 0x21]), // 15.04.21 BCD
                     0x95 => rep.extend_from_slice(b"QH251010"),
-                    _ => {}
+                    _ => {
+                        // Unsupported identifier: negative response, like the ECU
+                        self.enqueue_isotp_reply(&[0x7F, 0x1A, 0x12]);
+                        return;
+                    }
                 }
                 self.enqueue_isotp_reply(&rep);
             }
@@ -454,6 +478,15 @@ mod tests {
         // 1. Safe info + DTCs + Clear + Service test
         let info = M3cFlasher::read_info_only(&mut sim).unwrap();
         assert_eq!(info.vin.len(), 17);
+        if bin.is_none() {
+            // Padding (FF / 00 / trailing '-') is stripped from every field
+            assert_eq!(info.cal_id, "KM557EU2125101");
+            assert_eq!(info.hardware, "A2C00000001");
+            assert_eq!(info.supplier, "A2C0000000201");
+            assert_eq!(info.serial, "0000000001");
+            assert_eq!(info.version, "QH251010");
+            assert_eq!(info.date, "15.04.21");
+        }
         let dtcs = read_dtcs(&mut sim).unwrap();
         assert_eq!(dtcs.len(), 2);
         assert_eq!(dtcs[0].pcode, "P0122");
