@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+Identify and startup now show more detail. Nothing in the read or write path changed.
+
+The new Identify fields have been checked against the offline simulator and the stock firmware's ID table, not yet against a real ECU. Identify is read-only; a field the ECU does not answer shows `n/a`.
+
+### Identify
+- Shows battery voltage, the adapter, and its API, DLL and firmware versions each time.
+- Shows an aligned block: software number, hardware number, supplier number, part number, VIN, serial number and flash date.
+- Optional fields no longer fail Identify when the ECU does not answer them.
+- The software number (e.g. `KM557EU2125101`) is now used in the default file name of a Read. 0.2.0 used the hardware number (`A2C...`) there and labelled it "Calibration".
+
+### Startup
+- The log shows the CPU model and the Windows edition (e.g. `Microsoft Windows 11 Pro (64bit)`).
+
+### Simulator
+- Answers the same ID requests as the ECU (`1A 84`, `8C`, `92`, `93`) and rejects unsupported ones.
+
 ## 0.2.0
 
 Safety release. Nothing here changes the CAN protocol that was ported from M3C-Flasher; it adds checks around it. These changes are tested against the offline simulator only and still need testing on a real ECU with a BDM programmer at hand.
