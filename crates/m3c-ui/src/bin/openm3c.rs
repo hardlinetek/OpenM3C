@@ -2794,7 +2794,16 @@ impl eframe::App for OpenM3cApp {
                                         .stick_to_bottom(true)
                                         .show(ui, |ui| {
                                             ui.set_min_width(ui.available_width());
+                                            // The log sits inside a horizontal row, and a
+                                            // scroll area inherits that direction. Without
+                                            // this, every entry lands on one line.
+                                            ui.vertical(|ui| {
                                             for line in &self.logs {
+                                                if line.text.is_empty() {
+                                                    // Blank separator line between groups.
+                                                    ui.add_space(12.5);
+                                                    continue;
+                                                }
                                                 let col = match line.level {
                                                     LogLevel::Info => Color32::from_rgb(20, 20, 20),
                                                     LogLevel::Highlight => {
@@ -2818,6 +2827,7 @@ impl eframe::App for OpenM3cApp {
                                                 }
                                                 ui.label(text);
                                             }
+                                            });
                                         });
                                 });
 
