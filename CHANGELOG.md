@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+Display fix only. Nothing in the read, write or Identify path changed.
+
+### Log
+- Each log entry is on its own line again, with the blank lines between groups. In 0.3.0 the startup and Identify output ran together on one line and off the right edge. The saved session log file was not affected.
+
 ## 0.3.0
 
 Identify and startup now show more detail. Nothing in the read or write path changed.
@@ -44,7 +51,7 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 - An unreadable key store is renamed to `openm3c_keys.json.corrupt-<date>` and reported, instead of being silently replaced.
 - **Save .bin** stores the file's own seed/key pair, never a key typed into the box.
 - Choosing a file to write no longer replaces the key box or the opened `.bin`.
-- Keys are hidden in logs and CAN traces by default (Settings → Show 4-byte ECU keys).
+- Keys are hidden in logs and CAN traces by default (Settings â†’ Show 4-byte ECU keys).
 
 ### Other
 - Check / Fix CRC shows its result in a popup (all valid, or which headers were fixed and where the corrected copy was saved), reports read, repair and save errors, and is disabled while busy.
