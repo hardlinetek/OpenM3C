@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+Packaging only. Nothing in the read, write or Identify path changed.
+
+### Icon
+- `OpenM3C.exe` now carries the OpenM3C icon, so Explorer, the taskbar and shortcuts show it instead of the generic one.
+
 ## 0.3.1
 
 Display fix only. Nothing in the read, write or Identify path changed.
