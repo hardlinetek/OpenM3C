@@ -2609,7 +2609,10 @@ impl eframe::App for OpenM3cApp {
                         ui.horizontal_top(|ui| {
                             // LEFT COLUMN: Action buttons
                             ui.allocate_ui(Vec2::new(226.0, main_height), |ui| {
-                                ui.vertical(|ui| {
+                                // Centre-aligned column: a button's label follows the
+                                // layout's alignment, so a plain vertical layout puts the
+                                // labels of the wide buttons at the left edge.
+                                ui.with_layout(Layout::top_down(Align::Center), |ui| {
                                     let (_, backend) = self.selected_backend();
                                     let btn_h = 28.0;
 
