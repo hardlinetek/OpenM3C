@@ -6,6 +6,7 @@ Display fix only. Nothing in the read, write or Identify path changed.
 
 ### Main window
 - The **Identify** and **Help** labels are centred on their buttons. They sat at the left edge.
+- The **Logs** menu button in the top bar matches the buttons beside it: white text on black, with a working down arrow. It showed an empty box after "Logs" on a light grey background.
 
 ## 0.4.2
 

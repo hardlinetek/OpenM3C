@@ -2336,21 +2336,44 @@ impl eframe::App for OpenM3cApp {
                         self.show_settings = true;
                     }
 
-                    // BitBox-style Logs dropdown menu (manual p. 10)
-                    ui.menu_button(RichText::new("Logs ▾").color(Color32::WHITE).size(12.5), |ui| {
-                        if ui.button("Open Logs folder").clicked() {
-                            open_folder_in_os(&logs_dir());
-                            ui.close_menu();
+                    // Logs dropdown menu. A menu button is drawn with the default
+                    // (light) button colours, so make it match the flat white-on-black
+                    // buttons beside it; the menu's own contents keep the normal style.
+                    ui.scope(|ui| {
+                        let dark = Color32::from_rgb(52, 52, 52);
+                        let w = &mut ui.visuals_mut().widgets;
+                        for (state, fill) in [
+                            (&mut w.inactive, Color32::TRANSPARENT),
+                            (&mut w.hovered, dark),
+                            (&mut w.active, dark),
+                            (&mut w.open, dark),
+                        ] {
+                            state.weak_bg_fill = fill;
+                            state.bg_fill = fill;
+                            state.bg_stroke = Stroke::NONE;
+                            state.expansion = 0.0;
                         }
-                        if ui.button("Save log file as...").clicked() {
-                            self.save_log_as();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Clear screen log").clicked() {
-                            self.logs.clear();
-                            ui.close_menu();
-                        }
+                        // "\u{23F7}" is the down-pointing triangle in egui's built-in font
+                        // (the old "\u{25BE}" is not in it and showed as an empty box).
+                        ui.menu_button(
+                            RichText::new("Logs \u{23F7}").color(Color32::WHITE).size(12.5),
+                            |ui| {
+                                ui.set_style(ui.ctx().style());
+                                if ui.button("Open Logs folder").clicked() {
+                                    open_folder_in_os(&logs_dir());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Save log file as...").clicked() {
+                                    self.save_log_as();
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Clear screen log").clicked() {
+                                    self.logs.clear();
+                                    ui.close_menu();
+                                }
+                            },
+                        );
                     });
 
                     if menu_btn(ui, "Open .bin").clicked() && !self.busy {
