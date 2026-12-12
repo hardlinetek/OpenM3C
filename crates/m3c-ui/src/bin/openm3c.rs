@@ -1136,9 +1136,9 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                     &ctx,
                                     LogLevel::Highlight,
                                     if opts.include_boot_section {
-                                        "Writing 256 KB flash (Sections 1 & 2, incl. boot) — DO NOT disconnect power!"
+                                        "Writing 256 KB flash (Sections 1 and 2, including the boot code) — DO NOT disconnect power!"
                                     } else {
-                                        "Writing flash (Section 1; Section 2/boot only if unchanged) — DO NOT disconnect power!"
+                                        "Writing Section 1 (maps and application). The boot code is checked and not rewritten — DO NOT disconnect power!"
                                     },
                                 );
                                 let etx_p = etx.clone();
@@ -1156,7 +1156,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                             &format!(
                                                 "Write finished: {} blocks written{} | VIN {} | CRC-16 {}",
                                                 res.blocks_written,
-                                                if res.boot_section_written { " (incl. boot section)" } else { " (boot section unchanged, skipped)" },
+                                                if res.boot_section_written { " (including the boot code)" } else { " (boot code unchanged, not rewritten)" },
                                                 res.vin,
                                                 if res.checksum_fixed { "repaired (confirmed by user)" } else { "OK" }
                                             ),
