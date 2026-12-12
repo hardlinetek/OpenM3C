@@ -12,7 +12,7 @@
 > **No Seed-Key Algorithm Yet (Static Key Required)**
 > OpenM3C **does not currently contain the Continental M3C seed-key algorithm** to unlock an unknown ECU from scratch. It relies on the ECU's static 4-byte security key (`0x3FE5C..0x3FE5F`) being provided by the user, which requires an existing 256 KB read of that specific ECU (to extract its key via **Open .bin...**) or manual entry of its 4-byte key.
 
-Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husqvarna, and GasGas 2-stroke TPI motorcycles (`150 / 250 / 300 TPI`, 2018–2023), built in Rust for **Tactrix OpenPort 2.0** on **Windows** (32-bit J2534 `op20pt32.dll`).
+Open-source **Continental M3C CAN ECU flasher** for KTM, Husqvarna, and GasGas 2-stroke TPI motorcycles (`150 / 250 / 300 TPI`, 2018–2023), built in Rust for **Tactrix OpenPort 2.0** on **Windows** (32-bit J2534 `op20pt32.dll`).
 
 ---
 
@@ -22,9 +22,8 @@ Open-source **Continental M3C CAN ECU flasher & diagnostics tool** for KTM, Husq
   - Windows 32-bit J2534 (`op20pt32.dll`) raw 500 kbps CAN (`0x7E0` / `0x7E8`), battery voltage readout (`READ_VBATT`), and adapter firmware/DLL version detection.
   - Windows only: Tactrix ships the J2534 driver for Windows only. (Linux support was removed in 0.2.0.)
   - Built-in **Offline M3C ECU Simulator** for safe testing without connecting to a bike.
-- **ECU Identification & Diagnostics**:
-  - Read-only `KWP 0x1A` identification (VIN, Calibration/Hardware ID, Flash Date, Part/Boot version).
-  - Read & Clear Fault Codes (`KWP` / `OBD-II` / `UDS`) with KTM dash blink-code mapping.
+- **ECU Identification**:
+  - Read-only `KWP 0x1A` identification: software, hardware, supplier and part numbers, VIN, serial number and flash date.
 - **256 KB Full Flash Read & Write (`MC9S12XE`)**:
   - Strict 262,144-byte size check and live VIN match before anything is erased.
   - **CRC-16/MODBUS** verification. If a file's checksums need repairing, the exact headers and values are shown and you must confirm before writing.

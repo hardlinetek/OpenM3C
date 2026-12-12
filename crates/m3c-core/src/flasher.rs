@@ -204,7 +204,7 @@ pub fn addr_to_bin_offset(addr: u16) -> Option<usize> {
 
 /// Stateful M3C flasher session.
 ///
-/// Safety rule: once `connected` is true, diagnostics must NOT run until the
+/// Safety rule: once `connected` is true, no other KWP requests may run until the
 /// flash session is released and the ECU is power-cycled.
 pub struct M3cFlasher {
     pub connected: bool,
