@@ -1,10 +1,11 @@
 # Changelog
 
-## 0.3.3
+## 0.4.0
 
-Fixes the read-back check after a write.
+Fixes the read-back check after a write, and makes the boot option harder to pick by accident.
 
 ### Write
+- The write dialog's **Include boot section (Section 2)** option is now **Rewrite boot code (not needed for map edits)**. It is still off by default. Map edits never need it: with it off, the boot code is compared with the ECU and skipped when unchanged.
 - The read-back check no longer fails with "Verify Could Not Run ... Reauth NB1". On a real ECU, the check started while the ECU was still restarting after the write, so the ECU did not answer. OpenM3C now retries for about 9 seconds while the ECU restarts, and falls back to a full reconnect if it still gets no answer. The same fix applies to a Read started right after a Write.
 - If the check still cannot run, the message now says that the write itself completed and how to check the ECU. The old text said not to turn the ignition off, which the situation did not call for.
 
