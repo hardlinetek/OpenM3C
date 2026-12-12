@@ -39,6 +39,13 @@ pub struct M3cSimulator {
     pub pretend_real: bool,
     /// Flip one byte when this block address is written (tests verify-after-write).
     pub corrupt_write_block: Option<u16>,
+    /// After the end-of-write command, ignore every request for this long,
+    /// like a real ECU restarting into normal running mode.
+    pub restart_after_write: Duration,
+    /// Never answer `NB1` outside flash mode (`01 20`), to test the
+    /// full-reconnect fallback.
+    pub nb1_needs_flash_mode: bool,
+    restarting_until: Option<Instant>,
     /// Number of times flash mode (`01 20`) was requested.
     pub flash_mode_requests: usize,
     /// Number of key frames (`05 65` / `01 FF` with a key) received.
@@ -83,6 +90,9 @@ impl M3cSimulator {
             vbatt_mv: 13_400,
             pretend_real: false,
             corrupt_write_block: None,
+            restart_after_write: Duration::ZERO,
+            nb1_needs_flash_mode: false,
+            restarting_until: None,
             flash_mode_requests: 0,
             key_frames_received: 0,
             erased: Vec::new(),
@@ -163,6 +173,14 @@ impl M3cSimulator {
 
     fn handle_tx(&mut self, frame: &CanFrame) {
         let d = frame.data;
+
+        // Restarting after a write: the ECU is deaf
+        if let Some(until) = self.restarting_until {
+            if Instant::now() < until {
+                return;
+            }
+            self.restarting_until = None;
+        }
 
         // If receiving 32 raw 8-byte frames for LoadBuffer256
         if self.loading_write_buf {
@@ -249,6 +267,9 @@ impl M3cSimulator {
         if d[0] == 0x01 && d[1] == 0x00 && d[2] == 0x00 && d[3] == 0x02 && d[4] == 0x01 {
             self.in_flash_mode = false;
             self.push_resp([0x01, 0x00, 0, 0, 0, 0, 0, 0]);
+            if !self.restart_after_write.is_zero() {
+                self.restarting_until = Some(Instant::now() + self.restart_after_write);
+            }
             return;
         }
         if d[0] == 0x00 && d[1] == 0x00 && d[2] == 0x00 && d[3] == 0x02 {
@@ -262,6 +283,9 @@ impl M3cSimulator {
             return;
         }
         if d[0] == 0x04 && d[1] == 0x7D && d[2] == 0x4E && d[3] == 0x42 && d[4] == 0x31 {
+            if self.nb1_needs_flash_mode && !self.in_flash_mode {
+                return;
+            }
             self.push_resp([0x01, 0xA0, 0, 0, 0, 0, 0, 0]);
             return;
         }
@@ -604,6 +628,32 @@ mod tests {
         let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
         assert_eq!(rep.mismatched_blocks, vec![0x7801]);
         assert!(!rep.ok());
+    }
+
+    #[test]
+    fn verify_waits_for_ecu_restart_after_write() {
+        // Seen on hardware: right after a write the ECU did not answer NB1.
+        let (mut sim, mut f) = connected();
+        sim.restart_after_write = Duration::from_millis(2500);
+        let img = tuned_image();
+        f.write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap();
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
+        assert!(rep.ok(), "{rep:?}");
+    }
+
+    #[test]
+    fn verify_falls_back_to_full_connect() {
+        let (mut sim, mut f) = connected();
+        sim.nb1_needs_flash_mode = true;
+        let img = tuned_image();
+        f.write_full_flash(&mut sim, &img, &WriteOptions::default(), |_| {})
+            .unwrap();
+        let modes_before = sim.flash_mode_requests;
+        let rep = f.verify_flash(&mut sim, &sim_expected(&img), |_| {}).unwrap();
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(sim.flash_mode_requests, modes_before + 1, "expected a full connect");
+        assert!(f.connected);
     }
 
     #[test]

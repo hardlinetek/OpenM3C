@@ -1824,7 +1824,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m3c-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "m3c-transport"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "libloading",
  "m3c-core",
@@ -1840,7 +1840,7 @@ dependencies = [
 
 [[package]]
 name = "m3c-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "eframe",

@@ -173,6 +173,11 @@ impl VerifyReport {
     }
 }
 
+/// How many times the short re-unlock is tried after a write, and the pause
+/// between tries. About 9 s in total, then a full reconnect is tried.
+const REAUTH_ATTEMPTS: usize = 6;
+const REAUTH_RETRY_DELAY_MS: u64 = 1000;
+
 /// Section 1 (application & calibration) block range.
 const SECTION1_BLOCKS: (u16, u16) = (0x7800, 0x79FF);
 /// Section 2 (system & boot) block range.
@@ -688,17 +693,54 @@ impl M3cFlasher {
         Ok(info)
     }
 
+    /// Re-unlock the ECU for reading after a write.
+    ///
+    /// After the end-of-write command the ECU restarts into normal running
+    /// mode and does not answer for a moment (seen on hardware: an immediate
+    /// `NB1` request got no reply). So the short re-unlock is retried while
+    /// the ECU restarts; if it never answers, a full CONNECT is tried once,
+    /// which is how a normally running ECU is unlocked in the first place.
     fn reauth_for_read(
         &mut self,
         transport: &mut dyn CanTransport,
         progress: &mut dyn FnMut(FlashProgress),
     ) -> Result<()> {
-        Self::send8(transport, [0x00, 0x00, 0x00, 0x02, 0, 0, 0, 0])?;
-        let _ = Self::wait_response(transport, 500)?;
+        let mut answered = false;
+        for attempt in 0..REAUTH_ATTEMPTS {
+            progress(FlashProgress {
+                phase: "Reconnecting".into(),
+                current: attempt,
+                total: REAUTH_ATTEMPTS,
+                message: format!(
+                    "Waiting for the ECU to restart ({}/{})...",
+                    attempt + 1,
+                    REAUTH_ATTEMPTS
+                ),
+            });
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(REAUTH_RETRY_DELAY_MS));
+            }
+            let _ = transport.clear_rx();
+            Self::send8(transport, [0x00, 0x00, 0x00, 0x02, 0, 0, 0, 0])?;
+            let _ = Self::wait_response(transport, 500)?;
 
-        Self::send8(transport, [0x04, 0x7D, 0x4E, 0x42, 0x31, 0, 0, 0])?;
-        let _ = Self::wait_response(transport, 500)?
-            .ok_or_else(|| M3cError::NoResponse("Reauth NB1".into()))?;
+            Self::send8(transport, [0x04, 0x7D, 0x4E, 0x42, 0x31, 0, 0, 0])?;
+            if Self::wait_response(transport, 500)?.is_some() {
+                answered = true;
+                break;
+            }
+        }
+        if !answered {
+            // Fall back to the cold-start sequence (TesterPresent, flash mode,
+            // NB1, seeds, RAM driver). On success the session is fully unlocked.
+            self.connect(transport, &mut *progress).map_err(|e| {
+                M3cError::NoResponse(format!(
+                    "the ECU did not accept a re-unlock after {} tries, and a full reconnect failed ({})",
+                    REAUTH_ATTEMPTS, e
+                ))
+            })?;
+            return Ok(());
+        }
 
         self.wait_seed1_and_answer(transport, 20_000)?;
         Self::upload_all_ram_blocks(transport, progress)?;
@@ -973,7 +1015,7 @@ impl M3cFlasher {
             }
             if !cmp.mismatched_blocks.is_empty() {
                 return Err(M3cError::Protocol(format!(
-                    "The image changes {} block(s) of Section 2 (system/boot, first at 0x{:04X}). Writing it is only recoverable with a BDM programmer if interrupted. Tick 'Include boot section' to write it anyway (nothing was changed on ECU).",
+                    "The image changes {} block(s) of Section 2 (system/boot, first at 0x{:04X}). Writing it is only recoverable with a BDM programmer if interrupted. Tick 'Rewrite boot code' to write it anyway (nothing was changed on ECU).",
                     cmp.mismatched_blocks.len(),
                     cmp.mismatched_blocks[0]
                 )));
