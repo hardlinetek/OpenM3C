@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -19,7 +19,12 @@ use m3c_core::flasher::{
     extract_bin_seed_key, format_bytes4, parse_bytes4, FlashProgress, M3cFlasher, WriteOptions,
     DEFAULT_MIN_VBATT_MV,
 };
-use m3c_core::{CanTransport, M3C_FLASH_SIZE};
+use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
+use m3c_core::maps::{
+    channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode, Channel,
+    LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
+};
+use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
 use serde::{Deserialize, Serialize};
 
@@ -1227,6 +1232,226 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
     (tx, erx)
 }
 
+/// The tune editor window's state: the tune being edited and what is shown.
+struct TuneEditorUi {
+    session: EditSession,
+    channel: Channel,
+    /// The real load-axis value each grid row stands for, per channel.
+    row_values: [Option<[f32; LOAD_ROWS]>; 3],
+}
+
+impl TuneEditorUi {
+    fn new(session: EditSession) -> Self {
+        let row_values =
+            Channel::ALL.map(|ch| load_row_values(&session.base, session.software, ch));
+        Self {
+            session,
+            channel: Channel::Fuel,
+            row_values,
+        }
+    }
+}
+
+/// What to tell the user when the editor will not open a tune.
+fn editor_refusal_text(e: &M3cError) -> String {
+    match e {
+        M3cError::NotEditable(why) => format!(
+            "{}.\n\nThe editor only changes software that has been verified against a map \
+             definition and a real dump:\n{}.\n\nThis tune can still be written to an ECU and \
+             checked as usual.",
+            why,
+            verified_software_list()
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// "+5", "-0.94": a grid value in its channel's unit.
+fn format_adjustment(ch: Channel, v: f32) -> String {
+    match channel_info(ch).mode {
+        AdjustMode::Degrees => format!("{:+.2}", v),
+        _ => format!("{:+.0}", v),
+    }
+}
+
+/// What the user asked for in the tune editor window this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorAction {
+    None,
+    Save,
+    Close,
+}
+
+/// Draw the tune editor window for `ed` and apply edits to its grids.
+fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction {
+    let mut open = true;
+    let mut save_clicked = false;
+    let mut close_clicked = false;
+    let mut zero_channel = false;
+    let mut zero_all = false;
+    egui::Window::new("Tune Editor")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(660.0);
+            let dark = Color32::from_rgb(20, 20, 20);
+            let dim = Color32::from_rgb(90, 90, 90);
+            let name_of = |p: &Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            if ed.session.readjusting {
+                ui.label(
+                    RichText::new(format!("Adjusting {}", name_of(&ed.session.opened_path)))
+                        .strong()
+                        .color(dark),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Values are totals against the starting tune, {}.",
+                        name_of(&ed.session.base_path)
+                    ))
+                    .color(dim),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("Editing {}", name_of(&ed.session.base_path)))
+                        .strong()
+                        .color(dark),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{}. Saving makes a new file; this one is not changed.",
+                    ed.session.software.name()
+                ))
+                .color(dim),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                for ch in Channel::ALL {
+                    ui.selectable_value(&mut ed.channel, ch, channel_info(ch).name);
+                }
+            });
+            ui.add_space(6.0);
+
+            let ch = ed.channel;
+            let def = channel_info(ch);
+            let decimals = if def.mode == AdjustMode::Degrees { 2 } else { 0 };
+            let rows = ed.row_values[ch.index()];
+            let grid = &mut ed.session.grids[ch.index()];
+            egui::Grid::new("tune_editor_grid")
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("{} \\ RPM", def.load_name)).color(dim).small());
+                    for c in 0..RPM_COLS {
+                        let rpm = if c == 0 {
+                            format!("{}\nup to {:.0}", RPM_LABELS[c], RPM_NODES[c])
+                        } else {
+                            format!("{}\n{:.0}", RPM_LABELS[c], RPM_NODES[c])
+                        };
+                        ui.label(RichText::new(rpm).color(dim).small());
+                    }
+                    ui.end_row();
+                    for r in 0..LOAD_ROWS {
+                        let label = match rows {
+                            Some(v) => format!("{}  ({:.0} {})", LOAD_LABELS[r], v[r], def.load_unit),
+                            None => LOAD_LABELS[r].to_string(),
+                        };
+                        ui.label(RichText::new(label).color(dim).small());
+                        for v in grid.adj[r].iter_mut() {
+                            // Blue adds (fuel, oil, advance), red takes away.
+                            let colour = if *v > 0.0 {
+                                Color32::from_rgb(20, 90, 200)
+                            } else if *v < 0.0 {
+                                Color32::from_rgb(190, 30, 25)
+                            } else {
+                                dark
+                            };
+                            let resp = ui
+                                .scope(|ui| {
+                                    ui.visuals_mut().override_text_color = Some(colour);
+                                    ui.add_sized(
+                                        [84.0, 22.0],
+                                        egui::DragValue::new(v)
+                                            .speed(def.step_small as f64 * 0.2)
+                                            .range(def.min_adj..=def.max_adj)
+                                            .fixed_decimals(decimals)
+                                            .suffix(format!(" {}", def.unit)),
+                                    )
+                                })
+                                .inner;
+                            // Settle on a value the map can store once the
+                            // drag or the typing is finished.
+                            if resp.drag_stopped() || resp.lost_focus() {
+                                *v = snap_adjustment(ch, *v);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(8.0);
+            let note = match ch {
+                Channel::Fuel => "Fuel is changed through the lambda target (both map switches). The airflow maps are not touched.",
+                Channel::Ignition => "Ignition moves in steps of 0.47 degrees, in both map switches. + is more advance.",
+                Channel::Oil => "Oil changes the oil injection map.",
+            };
+            ui.label(RichText::new(note).color(dim).small());
+            ui.label(
+                RichText::new(format!(
+                    "Limits per cell: {} to {} {}. Drag a cell, or click it and type.",
+                    format_adjustment(ch, def.min_adj),
+                    format_adjustment(ch, def.max_adj),
+                    def.unit
+                ))
+                .color(dim)
+                .small(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Less fuel, less oil or more ignition advance can damage the engine.")
+                    .color(Color32::from_rgb(185, 25, 20))
+                    .small(),
+            );
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Zero this channel").clicked() {
+                    zero_channel = true;
+                }
+                if ui.button("Zero all").clicked() {
+                    zero_all = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("  Close  ").clicked() {
+                        close_clicked = true;
+                    }
+                    if ui.button("  Save as new tune...  ").clicked() {
+                        save_clicked = true;
+                    }
+                });
+            });
+        });
+
+    if zero_all {
+        ed.session.grids = Default::default();
+    } else if zero_channel {
+        ed.session.grids[ed.channel.index()] = Default::default();
+    }
+    if save_clicked {
+        EditorAction::Save
+    } else if close_clicked || !open {
+        EditorAction::Close
+    } else {
+        EditorAction::None
+    }
+}
+
 struct OpenM3cApp {
     tx: Sender<Cmd>,
     rx: Receiver<Evt>,
@@ -1262,6 +1487,8 @@ struct OpenM3cApp {
     error_popup: Option<(String, String)>,
     /// Non-error result shown in a popup (e.g. Check / Fix CRC).
     info_popup: Option<(String, String)>,
+    /// The tune editor, while its window is open.
+    tune_editor: Option<TuneEditorUi>,
 }
 
 impl OpenM3cApp {
@@ -1348,6 +1575,7 @@ impl OpenM3cApp {
             pending_write: None,
             error_popup: None,
             info_popup: None,
+            tune_editor: None,
         };
 
         let ram_str = total_ram_mb()
@@ -1965,6 +2193,172 @@ impl OpenM3cApp {
         }
     }
 
+    // --- Tune editor ---------------------------------------------------------
+
+    fn prompt_open_tune_editor(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Select the 256 KB .bin to edit")
+            .add_filter("M3C Flash Binary", &["bin"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_tune_editor(&path, None);
+    }
+
+    /// Open `path` in the editor. `starting_tune` is given when the user has
+    /// been asked to locate the tune an edited tune was made from.
+    fn open_tune_editor(&mut self, path: &Path, starting_tune: Option<&Path>) {
+        match open_for_editing(path, starting_tune) {
+            Ok(OpenOutcome::Ready(session)) => {
+                let what = if session.readjusting {
+                    format!(
+                        "Tune editor: adjusting {} (made from {}), {}",
+                        path.display(),
+                        session.base_path.display(),
+                        session.software.name()
+                    )
+                } else {
+                    format!("Tune editor: {} ({})", path.display(), session.software.name())
+                };
+                self.push_log(LogLevel::Highlight, &what);
+                self.tune_editor = Some(TuneEditorUi::new(*session));
+            }
+            Ok(OpenOutcome::NeedStartingTune(name)) => {
+                let choose = rfd::MessageDialog::new()
+                    .set_title("Tune Editor")
+                    .set_description(format!(
+                        "This tune was made from {name}, which is not in the same folder.\n\n\
+                         To adjust it, choose that starting tune. Its adjustments are applied to \
+                         the starting tune again, so they do not stack."
+                    ))
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show();
+                if choose != rfd::MessageDialogResult::Ok {
+                    return;
+                }
+                let Some(base) = rfd::FileDialog::new()
+                    .set_title(format!("Locate the starting tune ({name})"))
+                    .add_filter("M3C Flash Binary", &["bin"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                if base.is_file() {
+                    self.open_tune_editor(path, Some(&base));
+                }
+            }
+            Err(e) => {
+                let msg = editor_refusal_text(&e);
+                self.push_log(
+                    LogLevel::Error,
+                    &format!("Tune editor: {} was not opened: {}", path.display(), e),
+                );
+                self.error_popup = Some(("Tune Editor".into(), msg));
+            }
+        }
+    }
+
+    /// Build the edited tune and save it, with its record, as a new file.
+    fn save_tune_editor(&mut self) {
+        let Some(mut ed) = self.tune_editor.take() else {
+            return;
+        };
+        // What is saved is what can be stored: whole percent, whole ignition steps.
+        for ch in Channel::ALL {
+            for v in ed.session.grids[ch.index()].adj.iter_mut().flatten() {
+                *v = snap_adjustment(ch, *v);
+            }
+        }
+        let built = match ed.session.build() {
+            Ok(b) => b,
+            Err(e) => {
+                self.error_popup = Some(("Tune Editor".into(), e.to_string()));
+                self.tune_editor = Some(ed);
+                return;
+            }
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save the edited tune as a new 256 KB .bin")
+            .set_file_name(ed.session.suggested_file_name())
+            .add_filter("M3C Flash Binary", &["bin"]);
+        if let Some(dir) = ed.session.base_path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(out) = dialog.save_file() else {
+            self.tune_editor = Some(ed);
+            return;
+        };
+        if let Err(e) = ed.session.save(&built, &out) {
+            let msg = format!("Could not save {}: {}", out.display(), e);
+            self.push_log(LogLevel::Error, &msg);
+            self.error_popup = Some(("Tune Editor".into(), msg));
+            self.tune_editor = Some(ed);
+            return;
+        }
+
+        // Report what was actually applied: the grid is interpolated onto the
+        // maps, so the largest change in a map can be a little under the value entered.
+        let mut applied = String::new();
+        for ch in Channel::ALL {
+            if let Some(st) = built.stats[ch.index()] {
+                let def = channel_info(ch);
+                applied.push_str(&format!(
+                    "\n  {}: {} to {} {} ({} cells)",
+                    def.name,
+                    format_adjustment(ch, st.min_applied),
+                    format_adjustment(ch, st.max_applied),
+                    def.unit,
+                    st.changed
+                ));
+            }
+        }
+        let base_name = ed
+            .session
+            .base_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.push_log(
+            LogLevel::Success,
+            &format!(
+                "Tune editor: saved {} ({}; {} checksum header(s) repaired){}",
+                out.display(),
+                ed.session.software.name(),
+                built.crc_fixed,
+                applied.replace("\n  ", "; ")
+            ),
+        );
+        self.info_popup = Some((
+            "Tune Editor".into(),
+            format!(
+                "Saved the edited tune:\n{}\n\n{}. Applied:{}\n\nThese are totals against the \
+                 starting tune, {}, which was not changed.\n\nIts adjustments were saved beside \
+                 it as {}. Keep the two files together: that record is what lets this tune be \
+                 adjusted again.\n\nTo flash it, open it with Open .bin and write it as usual.",
+                out.display(),
+                ed.session.software.name(),
+                applied,
+                base_name,
+                record_path(&out)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        ));
+    }
+
+    fn render_tune_editor(&mut self, ctx: &egui::Context) {
+        let Some(ed) = self.tune_editor.as_mut() else {
+            return;
+        };
+        match draw_tune_editor(ctx, ed) {
+            EditorAction::Save => self.save_tune_editor(),
+            EditorAction::Close => self.tune_editor = None,
+            EditorAction::None => {}
+        }
+    }
+
     fn draw_header_banner(&self, ui: &mut egui::Ui) {
         egui::Frame::none()
             .fill(Color32::WHITE)
@@ -2315,7 +2709,7 @@ impl eframe::App for OpenM3cApp {
             ));
         }
 
-        // 1. Black Top Menu Bar (Settings | Logs ▾ | Check / Fix CRC | Release ECU)
+        // 1. Black Top Menu Bar (Settings | Logs ▾ | Open .bin | Check / Fix CRC | Tune Editor | Release ECU)
         egui::TopBottomPanel::top("menu_bar")
             .frame(
                 egui::Frame::none()
@@ -2382,6 +2776,11 @@ impl eframe::App for OpenM3cApp {
 
                     if menu_btn(ui, "Check / Fix CRC").clicked() && !self.busy {
                         self.check_fix_crc_file();
+                    }
+
+                    // Works on files, not on the ECU, so it is always available.
+                    if menu_btn(ui, "Tune Editor").clicked() && !self.busy {
+                        self.prompt_open_tune_editor();
                     }
 
                     if self.flash_active && !self.busy && menu_btn(ui, "Release ECU").clicked() {
@@ -3071,6 +3470,9 @@ impl eframe::App for OpenM3cApp {
             self.pending_write = None;
         }
 
+        // Tune Editor
+        self.render_tune_editor(ctx);
+
         // Info (result) Popup
         let mut close_info = false;
         if let Some((ref title, ref msg)) = self.info_popup {
@@ -3183,6 +3585,56 @@ mod tests {
             other => panic!("expected Fixed, got {:?}", other),
         }
         assert!(verify_checksums(&img).unwrap().all_valid);
+    }
+
+    #[test]
+    fn editor_refusal_names_the_verified_software() {
+        let e = M3cError::NotEditable("ECU software 'KM557EU2125105' has not been verified for editing".into());
+        let text = editor_refusal_text(&e);
+        assert!(text.starts_with("ECU software 'KM557EU2125105' has not been verified for editing."));
+        assert!(text.contains(verified_software_list()));
+        assert!(text.contains("can still be written to an ECU"));
+        // Other errors (a file that cannot be read, say) are shown as they are.
+        let io = M3cError::Io(std::io::Error::other("disk gone"));
+        assert_eq!(editor_refusal_text(&io), "I/O error: disk gone");
+    }
+
+    /// The editor window lays out and draws without a display, for every
+    /// channel, whether or not the starting tune's axes can be shown.
+    #[test]
+    fn tune_editor_window_draws_headless() {
+        let session = EditSession {
+            opened_path: PathBuf::from("EDIT_ORIG_BIKE.bin"),
+            base_path: PathBuf::from("ORIG_BIKE.bin"),
+            base: vec![0u8; M3C_FLASH_SIZE],
+            software: m3c_core::maps::EcuSoftware::Sw2021Plus,
+            readjusting: true,
+            grids: Default::default(),
+        };
+        let mut ed = TuneEditorUi::new(session);
+        ed.session.grids[Channel::Fuel.index()].adj[4][4] = 5.0;
+        ed.session.grids[Channel::Ignition.index()].adj[0][0] = -0.9375;
+        ed.row_values[Channel::Fuel.index()] = Some([0.0, 18.0, 36.0, 54.0, 72.0]);
+        let ctx = egui::Context::default();
+        for ch in Channel::ALL {
+            ed.channel = ch;
+            let mut action = EditorAction::Close;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                action = draw_tune_editor(ctx, &mut ed);
+            });
+            assert_eq!(action, EditorAction::None, "{ch:?}");
+            assert!(!out.shapes.is_empty(), "{ch:?} drew nothing");
+        }
+        // Drawing does not disturb the values.
+        assert_eq!(ed.session.grids[Channel::Fuel.index()].adj[4][4], 5.0);
+        assert_eq!(ed.session.grids[Channel::Ignition.index()].adj[0][0], -0.9375);
+    }
+
+    #[test]
+    fn adjustments_are_shown_in_their_channels_unit() {
+        assert_eq!(format_adjustment(Channel::Fuel, 5.0), "+5");
+        assert_eq!(format_adjustment(Channel::Oil, -10.0), "-10");
+        assert_eq!(format_adjustment(Channel::Ignition, -0.9375), "-0.94");
     }
 
     #[test]

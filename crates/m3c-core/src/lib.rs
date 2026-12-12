@@ -1,11 +1,13 @@
 //! `m3c-core`: OS-independent Continental M3C (KTM/Husqvarna/GasGas TPI)
-//! CAN flasher protocol, CRC-16/MODBUS checksum verifier, and KWP2000/OBD-II
-//! diagnostics.
+//! CAN flasher protocol, CRC-16/MODBUS checksum verifier, KWP2000/OBD-II
+//! diagnostics, and the tune editor's map engine.
 
 pub mod blocks;
 pub mod checksum;
 pub mod diagnostics;
+pub mod editor;
 pub mod flasher;
+pub mod maps;
 pub mod sample;
 
 use std::time::Duration;
@@ -104,6 +106,9 @@ pub enum M3cError {
     Checksum(String),
     #[error("Mode locked: {0}")]
     Locked(String),
+    /// The tune editor refused an image; the text says which check failed.
+    #[error("{0}")]
+    NotEditable(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

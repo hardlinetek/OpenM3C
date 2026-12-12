@@ -1,0 +1,1218 @@
+//! Tune editor: Fuel, Ignition and Oil adjustments for a 256 KB M3C image.
+//!
+//! The editor works on a coarse grid of adjustments, engine speed across and
+//! engine load down, which is interpolated onto the ECU's own maps. Map
+//! addresses, sizes, axes and conversions come from the reverse-engineered
+//! XDFs for the 2021+ software and the 2020 software, and were checked against
+//! real dumps of every calibration id on the verified list:
+//!
+//! * **Fuel** - Lambda Setpoint `0x8410` / `0x8578`, 18 RPM x 20 throttle, U8,
+//!   one per map switch. `lambda = raw * 0.00390625 + 0.5`. Fuel delivered goes
+//!   as 1 / lambda, so "+5 % fuel" divides lambda by 1.05. The airflow maps
+//!   (`0x9000`, `0x8A76`) are deliberately left alone: they model air mass,
+//!   which is also the load axis of the ignition and oil maps.
+//! * **Ignition** - `0x7AA5` / `0x7CFD`, 30 RPM x 20 air mass, U8, one per map
+//!   switch. `degrees = raw * 0.46875 - 30`. Because of that offset a
+//!   percentage of the raw value is meaningless, so ignition is adjusted in
+//!   degrees (whole raw steps).
+//! * **Oil** - `0xA4C8`, 6 air mass x 8 RPM, U16, cc/h.
+//!
+//! Each map's own RPM and load axes are read from the image, so a grid column
+//! labelled 7k lands on the map cells at 7000 RPM.
+//!
+//! Only software that has been verified is edited: see [`check_editable`].
+//!
+//! This is the same engine, with the same definitions, limits and edit-record
+//! format, as the TouchM3C handheld (`lib/m3c_core/src/m3c_maps.cpp` there).
+//! A change to either must be made in both.
+
+use serde::{Deserialize, Serialize};
+
+use crate::checksum::{crc16_modbus_update, verify_checksums};
+use crate::{M3cError, Result, M3C_FLASH_SIZE};
+
+/// Calibration id ("software number") inside a 256 KB M3C image.
+pub const BIN_CAL_ID_OFFSET: usize = 0x68F0;
+pub const BIN_CAL_ID_LEN: usize = 14;
+
+/// Checksum of the ECU's program code, stored big-endian at this offset. It is
+/// fixed per software family (it does not change when maps are edited), so it
+/// identifies the code a calibration belongs to.
+pub const APP_CRC_OFFSET: usize = 0x4;
+pub const APP_CRC_2020: u16 = 0x5196;
+pub const APP_CRC_2021_PLUS: u16 = 0xD52F;
+
+/// The grid: 6 RPM columns x 5 load rows.
+pub const RPM_COLS: usize = 6;
+pub const LOAD_ROWS: usize = 5;
+
+/// Engine speed of each grid column, and labels for both axes (low -> high).
+pub const RPM_NODES: [f32; RPM_COLS] = [1500.0, 3000.0, 5000.0, 7000.0, 9000.0, 11000.0];
+pub const RPM_LABELS: [&str; RPM_COLS] = ["idle", "3k", "5k", "7k", "9k", "11k"];
+pub const LOAD_LABELS: [&str; LOAD_ROWS] = ["low", "1/4", "1/2", "3/4", "high"];
+
+/// The calibration id stored in an image, or an empty string if there is none.
+pub fn extract_bin_cal_id(image: &[u8]) -> String {
+    match image.get(BIN_CAL_ID_OFFSET..BIN_CAL_ID_OFFSET + BIN_CAL_ID_LEN) {
+        Some(id) if id.iter().all(|b| b.is_ascii_graphic()) => {
+            String::from_utf8_lossy(id).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Channel {
+    Fuel,
+    Ignition,
+    Oil,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 3] = [Channel::Fuel, Channel::Ignition, Channel::Oil];
+
+    pub fn index(self) -> usize {
+        match self {
+            Channel::Fuel => 0,
+            Channel::Ignition => 1,
+            Channel::Oil => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdjustMode {
+    /// `new = raw * (1 + value / 100)`
+    Percent,
+    /// `new = raw + value / unit_per_raw`
+    Degrees,
+    /// The value is percent fuel; the map holds lambda:
+    /// `lambda = raw * unit_per_raw + raw_offset`, `new lambda = lambda / (1 + value / 100)`.
+    FuelViaLambda,
+}
+
+/// An axis stored in the image as `count` big-endian values of `elem_bytes`.
+#[derive(Debug, Clone, Copy)]
+pub struct AxisDef {
+    pub offset: usize,
+    pub count: usize,
+    pub elem_bytes: usize,
+}
+
+/// One table inside the image, with the axes the firmware uses for it.
+#[derive(Debug, Clone, Copy)]
+pub struct TableDef {
+    pub data_offset: usize,
+    pub rows: usize,
+    pub cols: usize,
+    /// 1 (U8) or 2 (U16, big-endian).
+    pub elem_bytes: usize,
+    /// `true`: RPM down the rows, load across the columns.
+    pub rpm_is_rows: bool,
+    pub rpm_axis: AxisDef,
+    /// RPM per raw axis unit.
+    pub rpm_scale: f32,
+    /// Throttle or air mass, low to high.
+    pub load_axis: AxisDef,
+}
+
+/// Everything the editor needs to know about one channel.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelDef {
+    pub channel: Channel,
+    pub name: &'static str,
+    pub mode: AdjustMode,
+    /// Degrees: degrees per raw step. FuelViaLambda: lambda per raw step.
+    pub unit_per_raw: f32,
+    /// FuelViaLambda: lambda at raw 0.
+    pub raw_offset: f32,
+    /// Limits on a grid value, in the channel's unit.
+    pub min_adj: f32,
+    pub max_adj: f32,
+    /// The editor's two step sizes.
+    pub step_small: f32,
+    pub step_large: f32,
+    /// "%" or "deg".
+    pub unit: &'static str,
+    /// What the load axis of this channel is, and how to show its values.
+    pub load_name: &'static str,
+    pub load_unit: &'static str,
+    /// Display units per raw load-axis unit.
+    pub load_scale: f32,
+    pub tables: &'static [TableDef],
+}
+
+/// The adjustment grid. Values are in the channel's unit (percent for Fuel and
+/// Oil, degrees for Ignition), indexed `[load][rpm]`.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Overlay {
+    pub adj: [[f32; RPM_COLS]; LOAD_ROWS],
+}
+
+impl Overlay {
+    pub fn any_nonzero(&self) -> bool {
+        self.adj.iter().flatten().any(|&v| v != 0.0)
+    }
+}
+
+/// The ECU software families the editor has map definitions for. Each has its
+/// own XDF and its own definition set; a tune is only ever edited with the set
+/// for the software it identifies as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EcuSoftware {
+    /// 2020 software.
+    Sw2020,
+    /// 2021+ software.
+    Sw2021Plus,
+}
+
+// --- map definitions ---------------------------------------------------------
+
+/// Degrees per raw step of the main ignition maps (`deg = raw * 0.46875 - 30`).
+const IGN_DEG_PER_RAW: f32 = 0.46875;
+/// Lambda Setpoint maps: `lambda = raw * 0.00390625 + 0.5`.
+const LAMBDA_PER_RAW: f32 = 0.003_906_25;
+const LAMBDA_AT_ZERO: f32 = 0.5;
+
+/// Shared 30-point RPM axis of the main ignition maps.
+const RPM_AXIS_MAIN: AxisDef = AxisDef {
+    offset: 0x6D85,
+    count: 30,
+    elem_bytes: 2,
+};
+/// 18-point RPM axis and 20-point throttle axis of the Lambda Setpoint maps.
+const RPM_AXIS_LAMBDA: AxisDef = AxisDef {
+    offset: 0x6E25,
+    count: 18,
+    elem_bytes: 2,
+};
+const TPS_AXIS: AxisDef = AxisDef {
+    offset: 0x6F39,
+    count: 20,
+    elem_bytes: 2,
+};
+const AIR_AXIS_IGN: AxisDef = AxisDef {
+    offset: 0x6CED,
+    count: 20,
+    elem_bytes: 2,
+};
+
+const fn lambda_table(data_offset: usize) -> TableDef {
+    TableDef {
+        data_offset,
+        rows: 18,
+        cols: 20,
+        elem_bytes: 1,
+        rpm_is_rows: true,
+        rpm_axis: RPM_AXIS_LAMBDA,
+        rpm_scale: 1.0,
+        load_axis: TPS_AXIS,
+    }
+}
+
+const fn ignition_table(data_offset: usize) -> TableDef {
+    TableDef {
+        data_offset,
+        rows: 30,
+        cols: 20,
+        elem_bytes: 1,
+        rpm_is_rows: true,
+        rpm_axis: RPM_AXIS_MAIN,
+        rpm_scale: 1.0,
+        load_axis: AIR_AXIS_IGN,
+    }
+}
+
+const OIL_TABLE: TableDef = TableDef {
+    data_offset: 0xA4C8,
+    rows: 6,
+    cols: 8,
+    elem_bytes: 2,
+    rpm_is_rows: false,
+    rpm_axis: AxisDef {
+        offset: 0x6B19,
+        count: 8,
+        elem_bytes: 1,
+    },
+    rpm_scale: 64.0,
+    load_axis: AxisDef {
+        offset: 0x6AD5,
+        count: 6,
+        elem_bytes: 2,
+    },
+};
+
+// The two software families must never share a definition file: the 2020
+// software has its scalars at 0xAE62-0xAFFF, and everything from 0xB2AB on, one
+// byte lower than the 2021+ software. Every map and axis the editor touches
+// lies below 0xAE62 (the highest is the oil map, ending at 0xA527), which is
+// why the two sets below hold the same addresses. They are still separate
+// sets, each taken from its own XDF and selected by the software an image
+// identifies as, so nothing from one family is ever applied to the other. Any
+// item added in the shifted ranges must be given per software.
+
+// 2021+ software: KM557EU2125101_300_TPI_Enhanced XDF (250 and 300 share it).
+const FUEL_TABLES_2021: [TableDef; 2] = [lambda_table(0x8410), lambda_table(0x8578)];
+const IGN_TABLES_2021: [TableDef; 2] = [ignition_table(0x7AA5), ignition_table(0x7CFD)];
+const OIL_TABLES_2021: [TableDef; 1] = [OIL_TABLE];
+
+// 2020 software: KM557EU2025002_300_TPI_Enhanced XDF.
+const FUEL_TABLES_2020: [TableDef; 2] = [lambda_table(0x8410), lambda_table(0x8578)];
+const IGN_TABLES_2020: [TableDef; 2] = [ignition_table(0x7AA5), ignition_table(0x7CFD)];
+const OIL_TABLES_2020: [TableDef; 1] = [OIL_TABLE];
+
+// Limits and steps are the same for every verified software. The tighter side
+// of each limit is the direction that damages a two-stroke: less fuel, less
+// oil, more advance.
+const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
+    ChannelDef {
+        channel: Channel::Fuel,
+        name: "Fuel",
+        mode: AdjustMode::FuelViaLambda,
+        unit_per_raw: LAMBDA_PER_RAW,
+        raw_offset: LAMBDA_AT_ZERO,
+        min_adj: -10.0,
+        max_adj: 25.0,
+        step_small: 1.0,
+        step_large: 5.0,
+        unit: "%",
+        load_name: "throttle",
+        load_unit: "deg",
+        load_scale: 0.001_953_125,
+        tables,
+    }
+}
+
+// Whole raw steps of 0.46875 deg: up to 6 steps (2.8 deg) of advance and 20
+// steps (9.4 deg) of retard, in steps of 1 and 4.
+const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
+    ChannelDef {
+        channel: Channel::Ignition,
+        name: "Ignition",
+        mode: AdjustMode::Degrees,
+        unit_per_raw: IGN_DEG_PER_RAW,
+        raw_offset: 0.0,
+        min_adj: -20.0 * IGN_DEG_PER_RAW,
+        max_adj: 6.0 * IGN_DEG_PER_RAW,
+        step_small: IGN_DEG_PER_RAW,
+        step_large: 4.0 * IGN_DEG_PER_RAW,
+        unit: "deg",
+        load_name: "air mass",
+        load_unit: "mg/cyc",
+        load_scale: 0.015_625,
+        tables,
+    }
+}
+
+const fn oil_def(tables: &'static [TableDef]) -> ChannelDef {
+    ChannelDef {
+        channel: Channel::Oil,
+        name: "Oil",
+        mode: AdjustMode::Percent,
+        unit_per_raw: 0.0,
+        raw_offset: 0.0,
+        min_adj: -10.0,
+        max_adj: 110.0,
+        step_small: 1.0,
+        step_large: 5.0,
+        unit: "%",
+        load_name: "air mass",
+        load_unit: "mg/cyc",
+        load_scale: 0.015_625,
+        tables,
+    }
+}
+
+static CHANNELS_2021: [ChannelDef; 3] = [
+    fuel_def(&FUEL_TABLES_2021),
+    ignition_def(&IGN_TABLES_2021),
+    oil_def(&OIL_TABLES_2021),
+];
+static CHANNELS_2020: [ChannelDef; 3] = [
+    fuel_def(&FUEL_TABLES_2020),
+    ignition_def(&IGN_TABLES_2020),
+    oil_def(&OIL_TABLES_2020),
+];
+
+/// The only software the editor will touch. An id belongs here only when a real
+/// dump carrying exactly that id has been checked against the family's XDF:
+/// program checksum, four valid checksum headers, and every axis of every
+/// edited map reading cleanly. Do not add an id on the strength of its name;
+/// other TPI models, older software and future releases stay out until a dump
+/// of that exact software has been verified.
+const VERIFIED_SOFTWARE: [(&str, EcuSoftware); 8] = [
+    // 2021+ 300
+    ("KM557EU2125101", EcuSoftware::Sw2021Plus),
+    ("KM557EU2125102", EcuSoftware::Sw2021Plus),
+    ("KM557EU2125103", EcuSoftware::Sw2021Plus),
+    ("KM557EU2125104", EcuSoftware::Sw2021Plus),
+    // 2021+ 250: the 250 and the 300 are treated as one software for the XDF.
+    ("KM555EU2125101", EcuSoftware::Sw2021Plus),
+    ("KM555EU2125103", EcuSoftware::Sw2021Plus),
+    // 2020 300
+    ("KM557EU2025001", EcuSoftware::Sw2020),
+    ("KM557EU2025002", EcuSoftware::Sw2020),
+];
+
+impl EcuSoftware {
+    /// Short name for messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            EcuSoftware::Sw2020 => "2020 software",
+            EcuSoftware::Sw2021Plus => "2021+ software",
+        }
+    }
+
+    /// The XDF the definitions for this software were taken from.
+    pub fn xdf(self) -> &'static str {
+        match self {
+            EcuSoftware::Sw2020 => {
+                "KM557EU2025002_300_TPI_Enhanced_v0.1.0_Claude_fable_52_2026-12-09.xdf"
+            }
+            EcuSoftware::Sw2021Plus => {
+                "KM557EU2125101_300_TPI_Enhanced_v0.1.0_Claude_fable_52_2026-12-09.xdf"
+            }
+        }
+    }
+
+    /// The program checksum every image of this software carries.
+    pub fn app_crc(self) -> u16 {
+        match self {
+            EcuSoftware::Sw2020 => APP_CRC_2020,
+            EcuSoftware::Sw2021Plus => APP_CRC_2021_PLUS,
+        }
+    }
+}
+
+/// Human-readable list of the verified calibration ids, for messages.
+pub fn verified_software_list() -> &'static str {
+    "KM557EU2125101 to 104, KM555EU2125101, KM555EU2125103, KM557EU2025001 and KM557EU2025002"
+}
+
+/// Identify the software from a calibration id alone. Exact match against the
+/// verified list only; nothing is matched by pattern.
+pub fn identify_cal_id(cal_id: &str) -> Option<EcuSoftware> {
+    VERIFIED_SOFTWARE
+        .iter()
+        .find(|(id, _)| *id == cal_id)
+        .map(|&(_, sw)| sw)
+}
+
+/// The definition of a channel for one software.
+pub fn channel_def(sw: EcuSoftware, ch: Channel) -> &'static ChannelDef {
+    match sw {
+        EcuSoftware::Sw2020 => &CHANNELS_2020[ch.index()],
+        EcuSoftware::Sw2021Plus => &CHANNELS_2021[ch.index()],
+    }
+}
+
+/// What is the same for a channel in every verified software: its name, unit,
+/// limits and step sizes (not its tables). For the editor's display.
+pub fn channel_info(ch: Channel) -> &'static ChannelDef {
+    &CHANNELS_2021[ch.index()]
+}
+
+/// Keep a grid value inside the channel's limits.
+pub fn clamp_adjustment(ch: Channel, value: f32) -> f32 {
+    let def = channel_info(ch);
+    value.clamp(def.min_adj, def.max_adj)
+}
+
+/// Round a grid value to what the channel can actually store, inside its
+/// limits: whole percent, or whole ignition steps.
+pub fn snap_adjustment(ch: Channel, value: f32) -> f32 {
+    let def = channel_info(ch);
+    let step = def.step_small;
+    clamp_adjustment(ch, (value / step).round() * step)
+}
+
+fn read_raw(image: &[u8], off: usize, elem_bytes: usize) -> u32 {
+    if elem_bytes == 1 {
+        image[off] as u32
+    } else {
+        ((image[off] as u32) << 8) | image[off + 1] as u32
+    }
+}
+
+/// Read an axis. `None` if it does not fit or is not a rising sequence with a
+/// real range (erased flash, for instance), in which case it must not be trusted.
+fn read_axis(image: &[u8], axis: &AxisDef, scale: f32) -> Option<Vec<f32>> {
+    if axis.count < 2 || axis.offset + axis.count * axis.elem_bytes > image.len() {
+        return None;
+    }
+    let mut out: Vec<f32> = Vec::with_capacity(axis.count);
+    for i in 0..axis.count {
+        let v = read_raw(image, axis.offset + i * axis.elem_bytes, axis.elem_bytes) as f32 * scale;
+        if out.last().is_some_and(|&prev| v < prev) {
+            return None;
+        }
+        out.push(v);
+    }
+    (out[out.len() - 1] > out[0]).then_some(out)
+}
+
+/// Decide whether an image may be edited, and with which definitions. Every
+/// one of these must hold, or the image is refused untouched:
+///
+/// 1. its calibration id is on the verified list;
+/// 2. the program checksum stored at [`APP_CRC_OFFSET`] is that family's;
+/// 3. the program code really has that checksum (it is recomputed), so the
+///    code is the code that was analysed, not merely labelled as it;
+/// 4. every axis of every map the editor changes reads as a rising sequence,
+///    as it does in every verified dump.
+///
+/// On refusal the error says which check failed, for the user.
+pub fn check_editable(image: &[u8]) -> Result<EcuSoftware> {
+    if image.len() != M3C_FLASH_SIZE {
+        return Err(M3cError::NotEditable("Not a 256 KB ECU image".into()));
+    }
+    // 1. The calibration id must be one that was verified.
+    let cal_id = extract_bin_cal_id(image);
+    let Some(sw) = identify_cal_id(&cal_id) else {
+        return Err(M3cError::NotEditable(format!(
+            "ECU software '{}' has not been verified for editing",
+            if cal_id.is_empty() {
+                "(no id)"
+            } else {
+                &cal_id
+            }
+        )));
+    };
+    // 2. The calibration id is ordinary calibration data and can be wrong or
+    //    edited; the program checksum says which code the image carries.
+    let stored = ((image[APP_CRC_OFFSET] as u16) << 8) | image[APP_CRC_OFFSET + 1] as u16;
+    if stored != sw.app_crc() {
+        return Err(M3cError::NotEditable(format!(
+            "The calibration id says {}, but the program in this file is not that software",
+            sw.name()
+        )));
+    }
+    // 3. That field is only a label unless the code actually sums to it.
+    let code_ok = verify_checksums(image).is_ok_and(|rep| {
+        rep.blocks
+            .iter()
+            .any(|b| b.crc_offset == APP_CRC_OFFSET && b.is_valid() && b.computed_crc == stored)
+    });
+    if !code_ok {
+        return Err(M3cError::NotEditable(format!(
+            "The program code in this file does not match its checksum, so it is not the verified {}",
+            sw.name()
+        )));
+    }
+    // 4. The maps must be where the verified software has them.
+    for ch in Channel::ALL {
+        let def = channel_def(sw, ch);
+        for t in def.tables {
+            if read_axis(image, &t.rpm_axis, t.rpm_scale).is_none()
+                || read_axis(image, &t.load_axis, 1.0).is_none()
+            {
+                return Err(M3cError::NotEditable(format!(
+                    "The {} map axes in this file are not where the verified software has them",
+                    def.name
+                )));
+            }
+        }
+    }
+    Ok(sw)
+}
+
+/// Position of an engine speed across the grid's RPM columns, 0 to 1.
+pub fn rpm_to_grid(rpm: f32) -> f32 {
+    let last = RPM_COLS - 1;
+    if rpm <= RPM_NODES[0] {
+        return 0.0;
+    }
+    if rpm >= RPM_NODES[last] {
+        return 1.0;
+    }
+    for i in 0..last {
+        if rpm <= RPM_NODES[i + 1] {
+            let t = (rpm - RPM_NODES[i]) / (RPM_NODES[i + 1] - RPM_NODES[i]);
+            return (i as f32 + t) / last as f32;
+        }
+    }
+    1.0
+}
+
+/// Bilinearly sample the grid. `rpm_n` and `load_n` are positions across the
+/// grid, 0 (first column / row) to 1 (last).
+pub fn sample_overlay(ov: &Overlay, rpm_n: f32, load_n: f32) -> f32 {
+    let fx = rpm_n.clamp(0.0, 1.0) * (RPM_COLS - 1) as f32;
+    let fy = load_n.clamp(0.0, 1.0) * (LOAD_ROWS - 1) as f32;
+    let (x0, y0) = (fx as usize, fy as usize);
+    let x1 = (x0 + 1).min(RPM_COLS - 1);
+    let y1 = (y0 + 1).min(LOAD_ROWS - 1);
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let top = ov.adj[y0][x0] + (ov.adj[y0][x1] - ov.adj[y0][x0]) * tx;
+    let bot = ov.adj[y1][x0] + (ov.adj[y1][x1] - ov.adj[y1][x0]) * tx;
+    top + (bot - top) * ty
+}
+
+/// The load-axis value, in display units, that each grid row stands for in the
+/// first table of `ch` (low to high). `None` if the axis cannot be read.
+pub fn load_row_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<[f32; LOAD_ROWS]> {
+    let def = channel_def(sw, ch);
+    let axis = read_axis(image, &def.tables.first()?.load_axis, def.load_scale)?;
+    let (lo, hi) = (axis[0], axis[axis.len() - 1]);
+    let mut out = [0.0; LOAD_ROWS];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = lo + (hi - lo) * i as f32 / (LOAD_ROWS - 1) as f32;
+    }
+    Some(out)
+}
+
+/// What an apply actually did, in the channel's unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApplyStats {
+    /// Which definitions were used.
+    pub software: EcuSoftware,
+    /// Cells whose stored value changed.
+    pub changed: usize,
+    /// Cells that hit the bottom or top of the storable range.
+    pub limited: usize,
+    /// Smallest and largest change among changed cells.
+    pub min_applied: f32,
+    pub max_applied: f32,
+}
+
+fn apply_table(
+    image: &mut [u8],
+    def: &ChannelDef,
+    t: &TableDef,
+    ov: &Overlay,
+    stats: &mut ApplyStats,
+) {
+    // Where each of the table's RPM and load breakpoints falls on the grid.
+    // check_editable() has already established that both axes are usable.
+    let (Some(rpm_axis), Some(load_axis)) = (
+        read_axis(image, &t.rpm_axis, t.rpm_scale),
+        read_axis(image, &t.load_axis, 1.0),
+    ) else {
+        return;
+    };
+    let (rpm_count, load_count) = if t.rpm_is_rows {
+        (t.rows, t.cols)
+    } else {
+        (t.cols, t.rows)
+    };
+    if rpm_axis.len() != rpm_count || load_axis.len() != load_count {
+        return;
+    }
+    let load_lo = load_axis[0];
+    let load_span = load_axis[load_axis.len() - 1] - load_lo;
+    let raw_max: i64 = if t.elem_bytes == 1 { 255 } else { 65535 };
+
+    for r in 0..t.rows {
+        for c in 0..t.cols {
+            let (rpm_idx, load_idx) = if t.rpm_is_rows { (r, c) } else { (c, r) };
+            let value = sample_overlay(
+                ov,
+                rpm_to_grid(rpm_axis[rpm_idx]),
+                (load_axis[load_idx] - load_lo) / load_span,
+            )
+            .clamp(def.min_adj, def.max_adj);
+            if value == 0.0 {
+                continue;
+            }
+            let off = t.data_offset + (r * t.cols + c) * t.elem_bytes;
+            let raw = read_raw(image, off, t.elem_bytes) as i64;
+            let wanted: i64 = match def.mode {
+                AdjustMode::Percent => (raw as f64 * (1.0 + value as f64 / 100.0)).round() as i64,
+                AdjustMode::Degrees => raw + (value / def.unit_per_raw).round() as i64,
+                AdjustMode::FuelViaLambda => {
+                    // More fuel means a lower lambda target.
+                    let lambda = raw as f64 * def.unit_per_raw as f64 + def.raw_offset as f64;
+                    let target = lambda / (1.0 + value as f64 / 100.0);
+                    ((target - def.raw_offset as f64) / def.unit_per_raw as f64).round() as i64
+                }
+            };
+            let v = wanted.clamp(0, raw_max);
+            if v == raw {
+                continue;
+            }
+            if t.elem_bytes == 1 {
+                image[off] = v as u8;
+            } else {
+                image[off] = (v >> 8) as u8;
+                image[off + 1] = v as u8;
+            }
+            let applied = match def.mode {
+                AdjustMode::Percent if raw != 0 => (v - raw) as f32 * 100.0 / raw as f32,
+                AdjustMode::Percent => 0.0,
+                AdjustMode::Degrees => (v - raw) as f32 * def.unit_per_raw,
+                AdjustMode::FuelViaLambda => {
+                    let before = raw as f64 * def.unit_per_raw as f64 + def.raw_offset as f64;
+                    let after = v as f64 * def.unit_per_raw as f64 + def.raw_offset as f64;
+                    ((before / after - 1.0) * 100.0) as f32
+                }
+            };
+            if stats.changed == 0 {
+                stats.min_applied = applied;
+                stats.max_applied = applied;
+            } else {
+                stats.min_applied = stats.min_applied.min(applied);
+                stats.max_applied = stats.max_applied.max(applied);
+            }
+            stats.changed += 1;
+            if v != wanted {
+                stats.limited += 1;
+            }
+        }
+    }
+}
+
+/// Apply `ov` to every table of `ch`, in place, using the definitions for the
+/// software the image identifies as. Refuses any image that does not pass
+/// [`check_editable`], without changing it. The caller must repair the
+/// checksums afterwards.
+pub fn apply_overlay(image: &mut [u8], ch: Channel, ov: &Overlay) -> Result<ApplyStats> {
+    let software = check_editable(image)?;
+    let def = channel_def(software, ch);
+    let mut stats = ApplyStats {
+        software,
+        changed: 0,
+        limited: 0,
+        min_applied: 0.0,
+        max_applied: 0.0,
+    };
+    for t in def.tables {
+        apply_table(image, def, t, ov, &mut stats);
+    }
+    Ok(stats)
+}
+
+/// A 32-bit fingerprint of a whole image, for telling whether a tune file is
+/// still the one that was saved (it is not a security check). Same value as
+/// the TouchM3C handheld computes, so edit records work on both.
+pub fn image_fingerprint(data: &[u8]) -> u32 {
+    if data.is_empty() {
+        return 0;
+    }
+    let (first, second) = data.split_at(data.len() / 2);
+    let a = crc16_modbus_update(0xFFFF, first) as u32;
+    let b = crc16_modbus_update(0x1D0F, second) as u32;
+    (a << 16) | b
+}
+
+/// How an edited tune was made: the tune it started from and the grid that was
+/// applied. Kept beside the edited tune (same name, `.adj`) so the tune can be
+/// re-opened showing the values already entered, and re-saved by applying the
+/// whole grid to the starting tune again. That keeps every adjustment, and the
+/// editor's limits, measured against the starting tune instead of stacking.
+///
+/// The JSON form is the one the TouchM3C handheld writes, so a tune edited on
+/// either can be adjusted on the other.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditRecord {
+    /// The starting tune, as `/tunes/<file name>` (the handheld's card path).
+    /// Only the file name matters here: it is looked for beside the edited tune.
+    pub base: String,
+    /// [`image_fingerprint`] of the starting tune when it was edited.
+    pub base_fp: u32,
+    /// [`image_fingerprint`] of the edited tune as saved.
+    pub result_fp: u32,
+    pub fuel: Overlay,
+    pub ign: Overlay,
+    pub oil: Overlay,
+}
+
+impl EditRecord {
+    /// The handheld keeps tunes in this folder of its card.
+    pub const CARD_TUNES_DIR: &'static str = "/tunes/";
+
+    pub fn grid(&self, ch: Channel) -> &Overlay {
+        match ch {
+            Channel::Fuel => &self.fuel,
+            Channel::Ignition => &self.ign,
+            Channel::Oil => &self.oil,
+        }
+    }
+
+    /// The file name of the starting tune, without any folder.
+    pub fn base_file_name(&self) -> &str {
+        self.base.rsplit(['/', '\\']).next().unwrap_or(&self.base)
+    }
+
+    /// A record can be edited by hand: never trust its values past the limits.
+    pub fn clamp_to_limits(&mut self) {
+        for ch in Channel::ALL {
+            let grid = match ch {
+                Channel::Fuel => &mut self.fuel,
+                Channel::Ignition => &mut self.ign,
+                Channel::Oil => &mut self.oil,
+            };
+            for v in grid.adj.iter_mut().flatten() {
+                *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
+            }
+        }
+    }
+}
+
+/// Builders for images that pass the editor's checks, shared by the tests of
+/// this module and of `editor`.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+    use crate::checksum::crc16_modbus;
+
+    pub(crate) fn put_u16(b: &mut [u8], off: usize, v: u32) {
+        b[off] = (v >> 8) as u8;
+        b[off + 1] = v as u8;
+    }
+
+    pub(crate) fn fill_table(b: &mut [u8], t: &TableDef, raw: u32) {
+        for i in 0..t.rows * t.cols {
+            if t.elem_bytes == 1 {
+                b[t.data_offset + i] = raw as u8;
+            } else {
+                put_u16(b, t.data_offset + i * 2, raw);
+            }
+        }
+    }
+
+    pub(crate) fn uniform(v: f32) -> Overlay {
+        Overlay {
+            adj: [[v; RPM_COLS]; LOAD_ROWS],
+        }
+    }
+
+    /// The axes of every map the editor changes, with the values found in the dumps.
+    pub(crate) fn put_axes(b: &mut [u8]) {
+        const RPM30: [u32; 30] = [
+            1000, 1500, 1700, 2000, 2250, 2500, 2750, 3000, 3250, 3500, 4000, 4250, 4500, 4750,
+            5000, 5250, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000, 9250, 9500, 9750, 10000,
+            10500, 11000,
+        ];
+        const RPM18: [u32; 18] = [
+            1500, 2000, 3000, 4500, 4750, 5000, 5500, 6000, 6500, 7000, 7500, 8000, 8500, 9000,
+            9500, 10000, 10500, 11000,
+        ];
+        const TPS: [f32; 20] = [
+            0.0, 0.5, 1.0, 2.0, 3.5, 5.0, 6.5, 8.0, 10.0, 12.0, 14.0, 17.0, 21.0, 26.0, 32.0, 40.0,
+            48.0, 56.0, 64.0, 72.0,
+        ];
+        const AIR20: [u32; 20] = [
+            0, 30, 45, 60, 75, 85, 95, 105, 125, 126, 150, 180, 200, 220, 240, 260, 290, 320, 340,
+            360,
+        ];
+        const OIL_RPM: [u32; 8] = [1792, 3008, 4544, 4992, 5504, 7488, 9024, 9984];
+        const OIL_AIR: [u32; 6] = [25, 45, 65, 100, 155, 360];
+        for (i, v) in RPM30.iter().enumerate() {
+            put_u16(b, 0x6D85 + i * 2, *v);
+        }
+        for (i, v) in RPM18.iter().enumerate() {
+            put_u16(b, 0x6E25 + i * 2, *v);
+        }
+        for (i, v) in TPS.iter().enumerate() {
+            put_u16(b, 0x6F39 + i * 2, (*v / 0.001_953_125) as u32);
+        }
+        for (i, v) in AIR20.iter().enumerate() {
+            put_u16(b, 0x6CED + i * 2, v * 64);
+        }
+        for (i, v) in OIL_RPM.iter().enumerate() {
+            b[0x6B19 + i] = (v / 64) as u8;
+        }
+        for (i, v) in OIL_AIR.iter().enumerate() {
+            put_u16(b, 0x6AD5 + i * 2, v * 64);
+        }
+    }
+
+    /// Give an image a program-checksum header (at offset 4) that is genuinely
+    /// valid and equals `crc`: one descriptor covering 0x1E0-0x1FF, with two
+    /// bytes in that range chosen so the range really sums to `crc`.
+    pub(crate) fn put_program_checksum(b: &mut [u8], crc: u16) {
+        b[..4].fill(0xFF);
+        put_u16(b, 4, crc as u32);
+        put_u16(b, 6, 1);
+        b[8..16].copy_from_slice(&[0x00, 0xF0, 0x81, 0xE0, 0x00, 0xF0, 0x81, 0xFF]);
+        for v in 0..=u16::MAX {
+            b[0x1E0] = (v >> 8) as u8;
+            b[0x1E1] = v as u8;
+            if crc16_modbus(&b[0x1E0..0x200]) == crc {
+                return;
+            }
+        }
+        panic!("could not build a program checksum");
+    }
+
+    /// A minimal image that passes every check the editor makes for the
+    /// software its calibration id names. `app_crc` overrides the checksum to
+    /// build a mismatch.
+    pub(crate) fn editor_buf(cal_id: &str, app_crc: Option<u16>) -> Vec<u8> {
+        let mut b = vec![0u8; M3C_FLASH_SIZE];
+        b[BIN_CAL_ID_OFFSET..BIN_CAL_ID_OFFSET + BIN_CAL_ID_LEN].copy_from_slice(cal_id.as_bytes());
+        let crc = app_crc.unwrap_or_else(|| {
+            identify_cal_id(cal_id).map_or(APP_CRC_2021_PLUS, EcuSoftware::app_crc)
+        });
+        put_program_checksum(&mut b, crc);
+        put_axes(&mut b);
+        b
+    }
+
+    pub(crate) fn std_buf() -> Vec<u8> {
+        editor_buf("KM557EU2125101", None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::*;
+    use super::*;
+    use crate::sample::synthetic_image;
+
+    #[test]
+    fn fuel_is_changed_through_the_lambda_maps_only() {
+        let fuel = channel_info(Channel::Fuel);
+        assert_eq!(fuel.mode, AdjustMode::FuelViaLambda);
+        assert_eq!(fuel.tables.len(), 2);
+        assert_eq!(fuel.tables[0].data_offset, 0x8410);
+        assert_eq!(fuel.tables[1].data_offset, 0x8578);
+
+        let mut buf = std_buf();
+        fill_table(&mut buf, &fuel.tables[0], 128); // lambda 1.000
+        fill_table(&mut buf, &fuel.tables[1], 128);
+        buf[0x9000..0x9000 + 1800].fill(0x5A); // airflow maps: must stay as they are
+        buf[0x8A76..0x8A76 + 1200].fill(0x5A);
+        let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(20.0)).unwrap();
+        assert_eq!(st.changed, 720);
+        // +20 % fuel: lambda 1.000 / 1.2 = 0.833 -> raw 85 (0.832), i.e. +20.2 % actual.
+        assert_eq!(buf[0x8410], 85);
+        assert_eq!(buf[0x8578], 85);
+        assert!((st.min_applied - 20.0).abs() < 0.3 && (st.max_applied - 20.0).abs() < 0.3);
+        assert!(buf[0x9000..0x9000 + 1800].iter().all(|&b| b == 0x5A));
+        assert!(buf[0x8A76..0x8A76 + 1200].iter().all(|&b| b == 0x5A));
+
+        let none = apply_overlay(&mut buf, Channel::Fuel, &Overlay::default()).unwrap();
+        assert_eq!(none.changed, 0);
+    }
+
+    #[test]
+    fn limits_hold_at_the_grid_and_when_applying() {
+        assert_eq!(clamp_adjustment(Channel::Fuel, 500.0), 25.0);
+        assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -10.0);
+        assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 110.0);
+        assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -10.0);
+        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 2.8125); // advance
+        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -9.375); // retard
+                                                                        // Typed values are snapped to what can be stored.
+        assert_eq!(snap_adjustment(Channel::Ignition, 1.0), 0.9375);
+        assert_eq!(snap_adjustment(Channel::Fuel, 4.6), 5.0);
+        assert_eq!(snap_adjustment(Channel::Fuel, 99.0), 25.0);
+
+        // A value past the limit that reaches apply_overlay anyway is clamped
+        // too: fuel can be leaned by 10 % at most, never cut.
+        let fuel = channel_info(Channel::Fuel);
+        let mut buf = std_buf();
+        fill_table(&mut buf, &fuel.tables[0], 128);
+        fill_table(&mut buf, &fuel.tables[1], 128);
+        let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(-100.0)).unwrap();
+        assert_eq!(buf[0x8410], 156); // lambda 1.000 / 0.9 = 1.111 -> raw 156
+        assert!((st.min_applied + 10.0).abs() < 0.3);
+        assert_eq!(st.limited, 0);
+    }
+
+    /// Ignition is stored as raw * 0.46875 - 30 degrees, so it is moved in
+    /// degrees (whole raw steps), identically in both map-switch tables.
+    #[test]
+    fn ignition_is_adjusted_in_degrees() {
+        let ign = channel_info(Channel::Ignition);
+        assert_eq!(ign.mode, AdjustMode::Degrees);
+        let mut buf = std_buf();
+        fill_table(&mut buf, &ign.tables[0], 100); // 16.875 deg
+        fill_table(&mut buf, &ign.tables[1], 40); // -11.25 deg: a percentage would move this the wrong amount
+        let st = apply_overlay(&mut buf, Channel::Ignition, &uniform(-2.0 * 0.46875)).unwrap();
+        assert_eq!(st.changed, 1200);
+        assert_eq!(buf[0x7AA5], 98);
+        assert_eq!(buf[0x7CFD], 38);
+        assert_eq!(st.min_applied, -0.9375);
+        assert_eq!(st.max_applied, -0.9375);
+
+        // One step is the smallest change, and it does change the map.
+        apply_overlay(&mut buf, Channel::Ignition, &uniform(ign.step_small)).unwrap();
+        assert_eq!(buf[0x7AA5], 99);
+    }
+
+    /// A grid column lands on the map cells at that engine speed, and the
+    /// value entered is what those cells get.
+    #[test]
+    fn the_grid_follows_the_maps_own_axes() {
+        let fuel = channel_info(Channel::Fuel);
+        let mut buf = std_buf();
+        fill_table(&mut buf, &fuel.tables[0], 128);
+        fill_table(&mut buf, &fuel.tables[1], 128);
+        let mut ov = Overlay::default();
+        ov.adj[4][3] = 10.0; // full throttle / 7k
+        let st = apply_overlay(&mut buf, Channel::Fuel, &ov).unwrap();
+        // In the Lambda Setpoint RPM axis, 7000 RPM is row 9, 9000 is row 13, 5000 is row 5.
+        let cell = |t: &TableDef, rpm_idx: usize, tps_idx: usize| {
+            buf[t.data_offset + rpm_idx * t.cols + tps_idx]
+        };
+        assert_eq!(cell(&fuel.tables[0], 9, 19), 105); // 7000 RPM, 72 deg: +10 % (lambda 0.910)
+        assert_eq!(cell(&fuel.tables[0], 10, 19), 110); // 7500 RPM: three quarters of it
+        assert_eq!(cell(&fuel.tables[0], 13, 19), 128); // 9000 RPM: the next column, untouched
+        assert_eq!(cell(&fuel.tables[0], 5, 19), 128); // 5000 RPM: untouched
+        assert_eq!(cell(&fuel.tables[1], 9, 19), 105); // same in the map-switch 2 table
+        assert!((st.max_applied - 10.0).abs() < 0.5);
+        assert!((rpm_to_grid(7000.0) - 0.6).abs() < 1e-4);
+
+        // The rows' real values, for the editor to show.
+        let rows = load_row_values(&buf, EcuSoftware::Sw2021Plus, Channel::Fuel).unwrap();
+        assert!(
+            (rows[0] - 0.0).abs() < 0.01
+                && (rows[2] - 36.0).abs() < 0.01
+                && (rows[4] - 72.0).abs() < 0.01
+        );
+    }
+
+    /// Adjusting an edited tune means applying the changed grid to the tune it
+    /// was made from. Then the grid values are totals, and the limits hold
+    /// however many times the tune is adjusted.
+    #[test]
+    fn readjusting_does_not_stack() {
+        let fuel = channel_info(Channel::Fuel);
+        let ign = channel_info(Channel::Ignition);
+        let mut start = std_buf();
+        for t in fuel.tables {
+            fill_table(&mut start, t, 128);
+        }
+        for t in ign.tables {
+            fill_table(&mut start, t, 100);
+        }
+        let fuel_pct = |b: &[u8]| ((1.0 / (b[0x8410] as f64 * 0.003_906_25 + 0.5)) - 1.0) * 100.0;
+
+        let mut edit1 = start.clone();
+        apply_overlay(&mut edit1, Channel::Fuel, &uniform(5.0)).unwrap();
+        // The rider wants +7 instead: the remembered grid goes from 5 to 7 and
+        // is applied to the starting tune again.
+        let mut edit2 = start.clone();
+        apply_overlay(&mut edit2, Channel::Fuel, &uniform(7.0)).unwrap();
+        assert!((fuel_pct(&edit2) - 7.0).abs() < 0.4);
+        // Applying +7 to the already-edited tune instead would have stacked to about +12.
+        let mut stacked = edit1.clone();
+        apply_overlay(&mut stacked, Channel::Fuel, &uniform(7.0)).unwrap();
+        assert!(fuel_pct(&stacked) > 11.0);
+
+        // Pressing the lean and advance limits again and again never passes them.
+        let (mut lean, mut advance) = (Overlay::default(), Overlay::default());
+        let mut tune = start.clone();
+        for _ in 0..5 {
+            for v in lean.adj.iter_mut().flatten() {
+                *v = clamp_adjustment(Channel::Fuel, *v - 10.0);
+            }
+            for v in advance.adj.iter_mut().flatten() {
+                *v = clamp_adjustment(Channel::Ignition, *v + ign.step_large);
+            }
+            tune = start.clone(); // always from the starting tune
+            apply_overlay(&mut tune, Channel::Fuel, &lean).unwrap();
+            apply_overlay(&mut tune, Channel::Ignition, &advance).unwrap();
+        }
+        assert!((fuel_pct(&tune) + 10.0).abs() < 0.4);
+        assert_eq!(tune[0x7AA5], 106); // 100 + 6 steps: 2.8 deg, the advance limit
+
+        // The fingerprint that ties an edit record to its files notices any change.
+        assert_eq!(image_fingerprint(&start), image_fingerprint(&start.clone()));
+        assert_ne!(image_fingerprint(&start), image_fingerprint(&edit1));
+        let mut one_bit = start.clone();
+        one_bit[0x3FFFF] ^= 1;
+        assert_ne!(image_fingerprint(&start), image_fingerprint(&one_bit));
+    }
+
+    /// Only calibration ids verified against an XDF and a real dump are editable.
+    #[test]
+    fn only_verified_software_is_identified() {
+        for id in [
+            "KM557EU2125101",
+            "KM557EU2125102",
+            "KM557EU2125103",
+            "KM557EU2125104",
+            "KM555EU2125101",
+            "KM555EU2125103",
+        ] {
+            assert_eq!(identify_cal_id(id), Some(EcuSoftware::Sw2021Plus), "{id}");
+        }
+        assert_eq!(identify_cal_id("KM557EU2025001"), Some(EcuSoftware::Sw2020));
+        assert_eq!(identify_cal_id("KM557EU2025002"), Some(EcuSoftware::Sw2020));
+        // Nothing is matched by pattern.
+        for id in [
+            "KM557EU2125105", // a later release of a verified family
+            "KM557EU2125207",
+            "KM555EU2125102", // 250 release with no dump
+            "KM555EU2125104",
+            "KM557EU2025003",
+            "KM557EU2225101", // a later model year
+            "KM553EU2125101", // another displacement
+            "KM557EU1825001", // older software
+            "KM557EU2125ABC",
+            "KM557EU2125",
+            "km557eu2125101",
+            "",
+        ] {
+            assert_eq!(identify_cal_id(id), None, "{id}");
+        }
+        assert!(EcuSoftware::Sw2020.xdf().contains("KM557EU2025002"));
+        assert!(EcuSoftware::Sw2021Plus.xdf().contains("KM557EU2125101"));
+
+        // The editor only reaches below the ranges where the two families
+        // differ (0xAE62 on), so neither set can touch a shifted item.
+        for sw in [EcuSoftware::Sw2020, EcuSoftware::Sw2021Plus] {
+            for ch in Channel::ALL {
+                for t in channel_def(sw, ch).tables {
+                    assert!(t.data_offset + t.rows * t.cols * t.elem_bytes <= 0xAE62);
+                    assert!(t.rpm_axis.offset + t.rpm_axis.count * t.rpm_axis.elem_bytes <= 0xAE62);
+                    assert!(
+                        t.load_axis.offset + t.load_axis.count * t.load_axis.elem_bytes <= 0xAE62
+                    );
+                }
+            }
+        }
+    }
+
+    /// An image is identified by its calibration id, its program checksum, the
+    /// program code itself, and its map axes.
+    #[test]
+    fn the_whole_image_is_checked_before_editing() {
+        assert!(check_editable(&synthetic_image()).is_err());
+        assert_eq!(
+            check_editable(&editor_buf("KM557EU2125103", None)).unwrap(),
+            EcuSoftware::Sw2021Plus
+        );
+        assert_eq!(
+            check_editable(&editor_buf("KM557EU2025001", None)).unwrap(),
+            EcuSoftware::Sw2020
+        );
+
+        // A 2021+ id on 2020 code (or the reverse), or code that is neither.
+        let mixed = editor_buf("KM557EU2125101", Some(APP_CRC_2020));
+        let mixed2 = editor_buf("KM557EU2025002", Some(APP_CRC_2021_PLUS));
+        let odd = editor_buf("KM557EU2125101", Some(0x1234));
+        // A verified id and checksum field are only labels: the program code
+        // must really sum to that checksum, and the axes must be readable.
+        let mut patched_code = std_buf();
+        patched_code[0x1F0] ^= 1; // inside the range the program checksum covers
+        let mut typed_in = vec![0u8; M3C_FLASH_SIZE]; // id and checksum field typed into a blank file
+        typed_in[BIN_CAL_ID_OFFSET..BIN_CAL_ID_OFFSET + BIN_CAL_ID_LEN]
+            .copy_from_slice(b"KM557EU2125101");
+        put_u16(&mut typed_in, APP_CRC_OFFSET, APP_CRC_2021_PLUS as u32);
+        let mut no_rpm_axis = std_buf();
+        no_rpm_axis[0x6E25..0x6E25 + 36].fill(0);
+        let mut falling_axis = editor_buf("KM557EU2025002", None);
+        put_u16(&mut falling_axis, 0x6F39 + 10, 1); // throttle axis no longer rising
+
+        let err = check_editable(&patched_code).unwrap_err().to_string();
+        assert!(err.contains("program code"), "{err}");
+
+        // Each supported image is edited with its own definitions.
+        for id in ["KM557EU2125101", "KM557EU2025002"] {
+            let mut buf = editor_buf(id, None);
+            fill_table(&mut buf, &channel_info(Channel::Fuel).tables[0], 128);
+            let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(10.0)).unwrap();
+            assert_eq!(Some(st.software), identify_cal_id(id));
+            assert_eq!(buf[0x8410], 105);
+        }
+
+        // Anything that is not verified is refused, and not one byte changed.
+        // That includes an unverified id on the same program code as a verified one.
+        for mut other in [
+            editor_buf("KM557EU2225101", None),
+            mixed,
+            mixed2,
+            odd,
+            editor_buf("KM557EU2125105", Some(APP_CRC_2021_PLUS)),
+            editor_buf("KM555EU2125102", Some(APP_CRC_2021_PLUS)),
+            patched_code,
+            typed_in,
+            no_rpm_axis,
+            falling_axis,
+            vec![0u8; 1000],
+        ] {
+            if other.len() == M3C_FLASH_SIZE {
+                fill_table(&mut other, &channel_info(Channel::Fuel).tables[0], 128);
+            }
+            let before = other.clone();
+            assert!(check_editable(&other).is_err());
+            assert!(apply_overlay(&mut other, Channel::Fuel, &uniform(10.0)).is_err());
+            assert_eq!(other, before);
+        }
+    }
+
+    #[test]
+    fn edit_records_use_the_handhelds_format() {
+        let mut ov = Overlay::default();
+        ov.adj[4][3] = 5.0;
+        let rec = EditRecord {
+            base: "/tunes/ORIG_ABC.bin".into(),
+            base_fp: 0x1234_5678,
+            result_fp: 0x9ABC_DEF0,
+            fuel: ov,
+            ign: Overlay::default(),
+            oil: Overlay::default(),
+        };
+        assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
+        assert_eq!(rec.grid(Channel::Fuel).adj[4][3], 5.0);
+        // A record edited by hand past the limits is pulled back inside them.
+        let mut wild = rec.clone();
+        wild.fuel.adj[0][0] = -80.0;
+        wild.ign.adj[0][0] = f32::NAN;
+        wild.oil.adj[0][0] = 900.0;
+        wild.clamp_to_limits();
+        assert_eq!(wild.fuel.adj[0][0], -10.0);
+        assert_eq!(wild.ign.adj[0][0], 0.0);
+        assert_eq!(wild.oil.adj[0][0], 110.0);
+    }
+
+    /// Runs the engine over real dumps, when a folder of them is supplied:
+    /// `OPENM3C_DUMP_DIR=<folder> cargo test -p m3c-core -- --ignored real_dumps`.
+    /// Prints no VIN and no key.
+    #[test]
+    #[ignore = "needs OPENM3C_DUMP_DIR pointing at a folder of real .bin dumps"]
+    fn real_dumps() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bin")) {
+                    out.push(p);
+                }
+            }
+        }
+        let dir = std::env::var("OPENM3C_DUMP_DIR").expect("set OPENM3C_DUMP_DIR");
+        let mut files = Vec::new();
+        walk(std::path::Path::new(&dir), &mut files);
+        let (mut editable, mut refused) = (0, 0);
+        let mut ov = Overlay::default();
+        ov.adj[4][4] = 5.0;
+        for f in files {
+            let img = std::fs::read(&f).unwrap();
+            if img.len() != M3C_FLASH_SIZE {
+                continue;
+            }
+            let cal = extract_bin_cal_id(&img);
+            match check_editable(&img) {
+                Ok(sw) => {
+                    assert_eq!(identify_cal_id(&cal), Some(sw));
+                    let mut edited = img.clone();
+                    for ch in Channel::ALL {
+                        let st = apply_overlay(&mut edited, ch, &ov).unwrap();
+                        assert!(st.changed > 0, "{cal}: {ch:?} changed nothing");
+                    }
+                    crate::checksum::fix_checksums(&mut edited).unwrap();
+                    // Still the same software, and nothing changed past the calibration area.
+                    assert_eq!(check_editable(&edited).unwrap(), sw);
+                    assert_eq!(edited[0xBBF0..], img[0xBBF0..]);
+                    editable += 1;
+                }
+                Err(e) => {
+                    assert!(
+                        identify_cal_id(&cal).is_none(),
+                        "{cal} is verified but refused: {e}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        println!("real dumps: {editable} editable, {refused} refused");
+        assert!(editable > 0);
+    }
+}
