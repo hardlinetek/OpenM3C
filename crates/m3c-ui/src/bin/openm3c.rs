@@ -14,7 +14,6 @@ use eframe::egui::{
     TextureOptions, Vec2,
 };
 use m3c_core::checksum::{fix_checksums, verify_checksums, FixedHeader, EXPECTED_CRC_HEADERS};
-use m3c_core::diagnostics::{clear_dtcs, read_dtcs};
 use m3c_core::extract_bin_vin;
 use m3c_core::flasher::{
     extract_bin_seed_key, format_bytes4, parse_bytes4, FlashProgress, M3cFlasher, WriteOptions,
@@ -629,8 +628,6 @@ enum Cmd {
         /// Seed/key stored in the file being written (used to unlock if needed).
         file_key: Option<SeedKey>,
     },
-    ReadDtc(BackendKind),
-    ClearDtc(BackendKind),
     ReleaseSession,
     Shutdown,
 }
@@ -1217,65 +1214,6 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                             },
                                         );
                                     }
-                                }
-                            }
-                        }
-                    }
-                    send_evt(&etx, &ctx, Evt::Busy(false));
-                }
-                Cmd::ReadDtc(backend) => {
-                    send_evt(&etx, &ctx, Evt::Busy(true));
-                    if flasher.connected {
-                        let msg = "Diagnostics locked during Flash Mode. Click 'Release ECU' and cycle ignition first.".to_string();
-                        log(&etx, &ctx, LogLevel::Error, &msg);
-                        send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Mode Active".into(), message: msg });
-                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
-                        log(&etx, &ctx, LogLevel::Highlight, "Reading fault codes (KWP/OBD/UDS)...");
-                        if let Some(ref mut t) = transport {
-                            match read_dtcs(t.as_mut()) {
-                                Ok(list) if list.is_empty() => {
-                                    log(&etx, &ctx, LogLevel::Success, "No fault codes stored.");
-                                }
-                                Ok(list) => {
-                                    log(&etx, &ctx, LogLevel::Error, &format!("Found {} fault code(s):", list.len()));
-                                    for d in list {
-                                        let blink = d
-                                            .blink_code
-                                            .map(|b| format!(" [Blink #{}]", b))
-                                            .unwrap_or_default();
-                                        log(
-                                            &etx,
-                                            &ctx,
-                                            LogLevel::Error,
-                                            &format!("  {}{} — {}", d.pcode, blink, d.description),
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    let msg = format!("Read DTC failed: {}", e);
-                                    log(&etx, &ctx, LogLevel::Error, &msg);
-                                    send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Read DTC Failed".into(), message: msg });
-                                }
-                            }
-                        }
-                    }
-                    send_evt(&etx, &ctx, Evt::Busy(false));
-                }
-                Cmd::ClearDtc(backend) => {
-                    send_evt(&etx, &ctx, Evt::Busy(true));
-                    if flasher.connected {
-                        let msg = "Diagnostics locked during Flash Mode. Click 'Release ECU' and cycle ignition first.".to_string();
-                        log(&etx, &ctx, LogLevel::Error, &msg);
-                        send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Mode Active".into(), message: msg });
-                    } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
-                        log(&etx, &ctx, LogLevel::Highlight, "Clearing fault codes...");
-                        if let Some(ref mut t) = transport {
-                            match clear_dtcs(t.as_mut()) {
-                                Ok(msg) => log(&etx, &ctx, LogLevel::Success, &msg),
-                                Err(e) => {
-                                    let msg = format!("Clear DTC failed: {}", e);
-                                    log(&etx, &ctx, LogLevel::Error, &msg);
-                                    send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Clear DTC Failed".into(), message: msg });
                                 }
                             }
                         }
@@ -2722,54 +2660,6 @@ impl eframe::App for OpenM3cApp {
                                     {
                                         self.show_help = true;
                                     }
-
-                                    // Push EEPROM (greyed-out until M4C) + DTC buttons to bottom
-                                    let bottom_rows_h = btn_h * 2.0 + 9.0;
-                                    let spacer = (ui.available_height() - bottom_rows_h).max(10.0);
-                                    ui.add_space(spacer);
-
-                                    // Greyed-out Read EEPROM / Write EEPROM (pending M4C support)
-                                    let eeprom_tip = "EEPROM Read/Write is disabled for M3C and will be enabled when Continental M4C (2024+ TBI) support is added.";
-                                    ui.horizontal(|ui| {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new("Read EEPROM")
-                                                .min_size(Vec2::new(109.0, btn_h)),
-                                        )
-                                        .on_disabled_hover_text(eeprom_tip);
-                                        ui.add_space(2.0);
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::new("Write EEPROM")
-                                                .min_size(Vec2::new(109.0, btn_h)),
-                                        )
-                                        .on_disabled_hover_text(eeprom_tip);
-                                    });
-                                    ui.add_space(5.0);
-
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.busy,
-                                                egui::Button::new("Read DTC")
-                                                    .min_size(Vec2::new(109.0, btn_h)),
-                                            )
-                                            .clicked()
-                                        {
-                                            let _ = self.tx.send(Cmd::ReadDtc(backend.clone()));
-                                        }
-                                        ui.add_space(2.0);
-                                        if ui
-                                            .add_enabled(
-                                                !self.busy,
-                                                egui::Button::new("Clear DTC")
-                                                    .min_size(Vec2::new(109.0, btn_h)),
-                                            )
-                                            .clicked()
-                                        {
-                                            let _ = self.tx.send(Cmd::ClearDtc(backend));
-                                        }
-                                    });
                                 });
                             });
 
