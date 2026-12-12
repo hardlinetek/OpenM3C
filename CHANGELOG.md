@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+Display fix only. Nothing in the read, write or Identify path changed.
+
+### Main window
+- The **Identify** and **Help** labels are centred on their buttons. They sat at the left edge.
+
 ## 0.4.2
 
 Removes the fault-code and EEPROM buttons. Nothing in the read, write or Identify path changed.
