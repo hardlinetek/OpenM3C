@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.2
+
+Fixes Read DTC listing fault codes that are not there.
+
+### Fault codes
+- **Read DTC** now asks the ECU one way only: `18 00 FF 00`, the request its firmware accepts for stored fault codes (OBD Mode 03 only if that gets no answer). Earlier versions sent six different requests and merged every answer. One of them (`17`) returns longer records, which were read as extra codes, so the list was inflated (16 codes in one report).
+- Each code now shows its status byte and which request it came from.
+- **Clear DTC** reads the codes again afterwards and says what is left. If the ECU refuses, the message says why (for example NRC 0x22: stop the engine, leave the ignition on).
+- Read DTC and Clear DTC log the raw CAN frames, so a log shows exactly what the ECU sent.
+
+The requests come from the stock firmware's service table and handlers, and are tested against the simulator. They have not been run on a real ECU yet; the raw frames in the log will confirm them.
+
 ## 0.4.1
 
 Wording fix only. Nothing in the read, write or Identify path changed.

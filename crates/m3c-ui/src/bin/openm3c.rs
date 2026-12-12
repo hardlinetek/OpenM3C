@@ -1230,9 +1230,16 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                         log(&etx, &ctx, LogLevel::Error, &msg);
                         send_evt(&etx, &ctx, Evt::ErrorPopup { title: "Flash Mode Active".into(), message: msg });
                     } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
-                        log(&etx, &ctx, LogLevel::Highlight, "Reading fault codes (KWP/OBD/UDS)...");
+                        log(&etx, &ctx, LogLevel::Highlight, "Reading fault codes...");
                         if let Some(ref mut t) = transport {
-                            match read_dtcs(t.as_mut()) {
+                            // Log the raw frames so a report shows exactly what the ECU sent.
+                            let mut traced = TraceTransport {
+                                inner: t.as_mut(),
+                                etx: etx.clone(),
+                                ctx: ctx.clone(),
+                                show_keys,
+                            };
+                            match read_dtcs(&mut traced) {
                                 Ok(list) if list.is_empty() => {
                                     log(&etx, &ctx, LogLevel::Success, "No fault codes stored.");
                                 }
@@ -1247,7 +1254,16 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                             &etx,
                                             &ctx,
                                             LogLevel::Error,
-                                            &format!("  {}{} — {}", d.pcode, blink, d.description),
+                                            &format!(
+                                                "  {}{} — {}{} [{}]",
+                                                d.pcode,
+                                                blink,
+                                                d.description,
+                                                d.status
+                                                    .map(|s| format!(" (status 0x{:02X})", s))
+                                                    .unwrap_or_default(),
+                                                d.method
+                                            ),
                                         );
                                     }
                                 }
@@ -1270,8 +1286,36 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                     } else if ensure_open(&mut transport, &mut active_backend, &mut flasher, &backend, &etx, &ctx) {
                         log(&etx, &ctx, LogLevel::Highlight, "Clearing fault codes...");
                         if let Some(ref mut t) = transport {
-                            match clear_dtcs(t.as_mut()) {
-                                Ok(msg) => log(&etx, &ctx, LogLevel::Success, &msg),
+                            let mut traced = TraceTransport {
+                                inner: t.as_mut(),
+                                etx: etx.clone(),
+                                ctx: ctx.clone(),
+                                show_keys,
+                            };
+                            match clear_dtcs(&mut traced) {
+                                Ok(msg) => {
+                                    log(&etx, &ctx, LogLevel::Success, &msg);
+                                    // Read again, so the log shows what is really left.
+                                    match read_dtcs(&mut traced) {
+                                        Ok(left) if left.is_empty() => {
+                                            log(&etx, &ctx, LogLevel::Success, "No fault codes stored now.");
+                                        }
+                                        Ok(left) => {
+                                            let codes: Vec<String> = left.iter().map(|d| d.pcode.clone()).collect();
+                                            log(
+                                                &etx,
+                                                &ctx,
+                                                LogLevel::Error,
+                                                &format!(
+                                                    "{} fault code(s) still stored after clearing: {}. A fault that is still present comes straight back.",
+                                                    left.len(),
+                                                    codes.join(", ")
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => log(&etx, &ctx, LogLevel::Error, &format!("Could not re-read fault codes: {}", e)),
+                                    }
+                                }
                                 Err(e) => {
                                     let msg = format!("Clear DTC failed: {}", e);
                                     log(&etx, &ctx, LogLevel::Error, &msg);

@@ -46,6 +46,8 @@ pub struct M3cSimulator {
     /// full-reconnect fallback.
     pub nb1_needs_flash_mode: bool,
     restarting_until: Option<Instant>,
+    /// Refuse to clear fault codes (`7F .. 22`, conditions not correct).
+    pub refuse_clear: bool,
     /// Number of times flash mode (`01 20`) was requested.
     pub flash_mode_requests: usize,
     /// Number of key frames (`05 65` / `01 FF` with a key) received.
@@ -93,6 +95,7 @@ impl M3cSimulator {
             restart_after_write: Duration::ZERO,
             nb1_needs_flash_mode: false,
             restarting_until: None,
+            refuse_clear: false,
             flash_mode_requests: 0,
             key_frames_received: 0,
             erased: Vec::new(),
@@ -384,7 +387,15 @@ impl M3cSimulator {
                     self.enqueue_isotp_reply(&r);
                 }
             }
+            // Like the firmware: only `18 00 <FF00 | 0000>` is accepted
             0x18 => {
+                let ok = req.len() == 4
+                    && req[1] == 0x00
+                    && matches!((req[2], req[3]), (0xFF, 0x00) | (0x00, 0x00));
+                if !ok {
+                    self.enqueue_isotp_reply(&[0x7F, 0x18, 0x12]);
+                    return;
+                }
                 let mut rep = vec![0x58, self.dtcs.len() as u8];
                 for &c in &self.dtcs {
                     rep.push((c >> 8) as u8);
@@ -393,8 +404,16 @@ impl M3cSimulator {
                 }
                 self.enqueue_isotp_reply(&rep);
             }
-            0x03 => {
-                let mut rep = vec![0x43, self.dtcs.len() as u8];
+            // `17`: longer records (code, status, extra data). Not a DTC list.
+            0x17 => {
+                let mut rep = vec![0x57, self.dtcs.len() as u8];
+                for &c in &self.dtcs {
+                    rep.extend_from_slice(&[(c >> 8) as u8, (c & 0xFF) as u8, 0x60, 0x03, 0x51, 0x12, 0x34]);
+                }
+                self.enqueue_isotp_reply(&rep);
+            }
+            0x03 | 0x07 => {
+                let mut rep = vec![req[0] + 0x40, self.dtcs.len() as u8];
                 for &c in &self.dtcs {
                     rep.push((c >> 8) as u8);
                     rep.push((c & 0xFF) as u8);
@@ -402,10 +421,18 @@ impl M3cSimulator {
                 self.enqueue_isotp_reply(&rep);
             }
             0x14 => {
+                if self.refuse_clear {
+                    self.enqueue_isotp_reply(&[0x7F, 0x14, 0x22]);
+                    return;
+                }
                 self.dtcs.clear();
                 self.enqueue_isotp_reply(&[0x54]);
             }
             0x04 => {
+                if self.refuse_clear {
+                    self.enqueue_isotp_reply(&[0x7F, 0x04, 0x22]);
+                    return;
+                }
                 self.dtcs.clear();
                 self.enqueue_isotp_reply(&[0x44]);
             }
@@ -535,6 +562,25 @@ mod tests {
             Some(orig) => assert_eq!(read_res.data, orig),
             None => assert_eq!(read_res.data, synthetic_image()),
         }
+    }
+
+    #[test]
+    fn dtc_read_lists_only_stored_codes() {
+        // The simulated ECU also answers 17 / 03 / 07; none of that may add codes.
+        let mut sim = M3cSimulator::new(None);
+        let dtcs = read_dtcs(&mut sim).unwrap();
+        let codes: Vec<&str> = dtcs.iter().map(|d| d.pcode.as_str()).collect();
+        assert_eq!(codes, ["P0122", "P1107"]);
+        assert!(dtcs.iter().all(|d| d.status == Some(0x60) && d.method == "KWP 18"));
+    }
+
+    #[test]
+    fn dtc_clear_refusal_is_reported() {
+        let mut sim = M3cSimulator::new(None);
+        sim.refuse_clear = true;
+        let err = clear_dtcs(&mut sim).unwrap_err().to_string();
+        assert!(err.contains("NRC 0x22") && err.contains("Stop the engine"), "{err}");
+        assert_eq!(read_dtcs(&mut sim).unwrap().len(), 2);
     }
 
     #[test]

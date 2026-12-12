@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::{
     CanFrame, CanTransport, M3cError, Result, CAN_ID_BCAST_CLT_FLT, CAN_ID_BCAST_RPM_TPS,
-    CAN_ID_ECU_REQ, CAN_ID_ECU_RESP, CAN_ID_OBD_FUNC,
+    CAN_ID_ECU_REQ, CAN_ID_ECU_RESP,
 };
 
 /// Live engine telemetry matching ERM TPI Dash One & Dash Two + extended OBD/KWP channels.
@@ -326,143 +326,122 @@ pub fn poll_obd_pid(
 /// Standard OBD-II PIDs polled in round-robin on the M3C Live Dash.
 pub const LIVE_OBD_PIDS: &[u8] = &[0x0C, 0x11, 0x05, 0x0B, 0x0E, 0x0F, 0x33, 0x42, 0x04, 0x01];
 
-/// Read stored DTCs trying KWP (`0x18`, `0x17`), OBD-II (`0x03`, `0x07`), and UDS (`0x19 02`).
+fn push_dtc(found: &mut Vec<DecodedDtc>, code: u16, status: Option<u8>, method: &str) {
+    if code == 0 || code == 0xFFFF {
+        return;
+    }
+    let pcode = format_pcode(code);
+    if found.iter().any(|d| d.pcode == pcode) {
+        return;
+    }
+    let (blink_code, desc) = lookup_ktm_dtc(&pcode);
+    found.push(DecodedDtc {
+        pcode,
+        raw_hex: format!("{:04X}", code),
+        status,
+        method: method.into(),
+        blink_code,
+        description: desc.into(),
+    });
+}
+
+/// Parse a positive `18` reply: `58 <count> (<hi> <lo> <status>) x count`.
+fn parse_kwp18(r: &[u8]) -> Vec<DecodedDtc> {
+    let mut found = Vec::new();
+    if r.len() < 2 || r[0] != 0x58 {
+        return found;
+    }
+    let count = r[1] as usize;
+    for rec in r[2..].as_chunks::<3>().0.iter().take(count) {
+        push_dtc(
+            &mut found,
+            u16::from_be_bytes([rec[0], rec[1]]),
+            Some(rec[2]),
+            "KWP 18",
+        );
+    }
+    found
+}
+
+/// Parse a positive OBD-II Mode 03 reply: `43 <count> (<hi> <lo>) x count`,
+/// or without the count byte.
+fn parse_obd03(r: &[u8]) -> Vec<DecodedDtc> {
+    let mut found = Vec::new();
+    if r.is_empty() || r[0] != 0x43 {
+        return found;
+    }
+    let start = if r.len() >= 2 && (r.len() - 2).is_multiple_of(2) { 2 } else { 1 };
+    for rec in r[start..].as_chunks::<2>().0 {
+        push_dtc(&mut found, u16::from_be_bytes([rec[0], rec[1]]), None, "OBD 03");
+    }
+    found
+}
+
+/// Read the ECU's stored fault codes.
+///
+/// The M3C firmware's service table has `18` (read DTCs), `17`, `14` (clear)
+/// and OBD modes `03`/`04`/`07`; it has no UDS `19`. Its `18` handler accepts
+/// only `18 00 <group>` with group `FF00` (all) and answers
+/// `58 <count> (<DTC hi> <DTC lo> <status>)...`.
+///
+/// Only that one request is used. Earlier versions merged the answers to six
+/// different requests, including `17`, whose reply is not a list of 3-byte
+/// records, so it was read as extra codes that do not exist.
+/// OBD Mode 03 is used only if the ECU does not answer `18` positively.
 pub fn read_dtcs(transport: &mut dyn CanTransport) -> Result<Vec<DecodedDtc>> {
     let _ = isotp_request(transport, CAN_ID_ECU_REQ, &[0x3E, 0x01], 400, None)?;
 
-    let methods: [(&str, u32, &[u8]); 7] = [
-        ("KWP_18_02", CAN_ID_ECU_REQ, &[0x18, 0x02, 0xFF, 0x00]),
-        ("KWP_18_00", CAN_ID_ECU_REQ, &[0x18, 0x00, 0xFF, 0x00]),
-        ("KWP_17", CAN_ID_ECU_REQ, &[0x17, 0xFF, 0x00]),
-        ("OBD_03", CAN_ID_ECU_REQ, &[0x03]),
-        ("OBD_03F", CAN_ID_OBD_FUNC, &[0x03]),
-        ("OBD_07", CAN_ID_ECU_REQ, &[0x07]),
-        ("UDS_19", CAN_ID_ECU_REQ, &[0x19, 0x02, 0xFF]),
-    ];
-
-    let mut found = Vec::new();
-    let mut seen_pcodes = std::collections::HashSet::new();
-
-    for (name, req_id, req) in methods {
-        let Some(r) = isotp_request(transport, req_id, req, 700, None)? else {
-            continue;
-        };
-        if r.is_empty() || r[0] == 0x7F {
-            continue;
-        }
-        match r[0] {
-            0x58 if r.len() >= 2 => {
-                let num = r[1] as usize;
-                let mut i = 2;
-                let mut cnt = 0;
-                while i + 2 < r.len() && cnt < num {
-                    let code = u16::from_be_bytes([r[i], r[i + 1]]);
-                    let status = r[i + 2];
-                    if code != 0 && code != 0xFFFF {
-                        let pcode = format_pcode(code);
-                        if seen_pcodes.insert(pcode.clone()) {
-                            let (blink_code, desc) = lookup_ktm_dtc(&pcode);
-                            found.push(DecodedDtc {
-                                pcode,
-                                raw_hex: format!("{:04X}", code),
-                                status: Some(status),
-                                method: name.into(),
-                                blink_code,
-                                description: desc.into(),
-                            });
-                        }
-                    }
-                    i += 3;
-                    cnt += 1;
-                }
-            }
-            0x57 if r.len() >= 2 => {
-                let mut i = 2;
-                while i + 2 < r.len() {
-                    let code = u16::from_be_bytes([r[i], r[i + 1]]);
-                    let status = r[i + 2];
-                    if code != 0 && code != 0xFFFF {
-                        let pcode = format_pcode(code);
-                        if seen_pcodes.insert(pcode.clone()) {
-                            let (blink_code, desc) = lookup_ktm_dtc(&pcode);
-                            found.push(DecodedDtc {
-                                pcode,
-                                raw_hex: format!("{:04X}", code),
-                                status: Some(status),
-                                method: name.into(),
-                                blink_code,
-                                description: desc.into(),
-                            });
-                        }
-                    }
-                    i += 3;
-                }
-            }
-            0x43 | 0x47 => {
-                let start = if r.len() >= 2 && (r.len() - 2) % 2 == 0 { 2 } else { 1 };
-                let mut i = start;
-                while i + 1 < r.len() {
-                    let code = u16::from_be_bytes([r[i], r[i + 1]]);
-                    if code != 0 {
-                        let pcode = format_pcode(code);
-                        if seen_pcodes.insert(pcode.clone()) {
-                            let (blink_code, desc) = lookup_ktm_dtc(&pcode);
-                            found.push(DecodedDtc {
-                                pcode,
-                                raw_hex: format!("{:04X}", code),
-                                status: None,
-                                method: name.into(),
-                                blink_code,
-                                description: desc.into(),
-                            });
-                        }
-                    }
-                    i += 2;
-                }
-            }
-            0x59 if r.len() >= 3 => {
-                let mut i = 3;
-                while i + 3 < r.len() {
-                    let code16 = u16::from_be_bytes([r[i], r[i + 1]]);
-                    let status = r[i + 3];
-                    if code16 != 0 {
-                        let pcode = format_pcode(code16);
-                        if seen_pcodes.insert(pcode.clone()) {
-                            let (blink_code, desc) = lookup_ktm_dtc(&pcode);
-                            found.push(DecodedDtc {
-                                pcode,
-                                raw_hex: format!("{:02X}{:02X}{:02X}", r[i], r[i + 1], r[i + 2]),
-                                status: Some(status),
-                                method: name.into(),
-                                blink_code,
-                                description: desc.into(),
-                            });
-                        }
-                    }
-                    i += 4;
-                }
-            }
-            _ => {}
+    if let Some(r) = isotp_request(transport, CAN_ID_ECU_REQ, &[0x18, 0x00, 0xFF, 0x00], 1000, None)? {
+        if r.first() == Some(&0x58) {
+            return Ok(parse_kwp18(&r));
         }
     }
-
-    Ok(found)
+    match isotp_request(transport, CAN_ID_ECU_REQ, &[0x03], 1000, None)? {
+        Some(r) if r.first() == Some(&0x43) => Ok(parse_obd03(&r)),
+        Some(r) if r.first() == Some(&0x7F) => Err(M3cError::Protocol(format!(
+            "ECU refused the fault code request (NRC 0x{:02X})",
+            r.get(2).copied().unwrap_or(0)
+        ))),
+        _ => Err(M3cError::NoResponse("fault code request (18 00 FF 00 / 03)".into())),
+    }
 }
 
-/// Clear stored DTCs via KWP (`0x14 FF 00`) and OBD-II (`0x04`).
+/// Meaning of a negative response code for the clear request.
+fn clear_refusal(nrc: u8) -> String {
+    match nrc {
+        0x22 => "conditions not correct (NRC 0x22). Stop the engine, leave the ignition on, and try again".into(),
+        0x12 | 0x31 => format!("request not accepted (NRC 0x{:02X})", nrc),
+        0x78 => "ECU still busy (NRC 0x78)".into(),
+        other => format!("NRC 0x{:02X}", other),
+    }
+}
+
+/// Clear stored DTCs via KWP (`14 FF 00`), falling back to OBD-II Mode `04`.
+/// A refusal by the ECU is returned as an error that says why.
 pub fn clear_dtcs(transport: &mut dyn CanTransport) -> Result<String> {
     let _ = isotp_request(transport, CAN_ID_ECU_REQ, &[0x3E, 0x01], 400, None)?;
-    if let Some(r) = isotp_request(transport, CAN_ID_ECU_REQ, &[0x14, 0xFF, 0x00], 1500, None)? {
+    let mut refusal: Option<String> = None;
+
+    if let Some(r) = isotp_request(transport, CAN_ID_ECU_REQ, &[0x14, 0xFF, 0x00], 2000, None)? {
         if r.first() == Some(&0x54) {
-            return Ok("Cleared via KWP 0x14".into());
+            return Ok("ECU accepted the clear request (KWP 14)".into());
+        }
+        if r.first() == Some(&0x7F) {
+            refusal = Some(clear_refusal(r.get(2).copied().unwrap_or(0)));
         }
     }
-    if let Some(r) = isotp_request(transport, CAN_ID_ECU_REQ, &[0x04], 1500, None)? {
+    if let Some(r) = isotp_request(transport, CAN_ID_ECU_REQ, &[0x04], 2000, None)? {
         if r.first() == Some(&0x44) {
-            return Ok("Cleared via OBD-II Mode 04".into());
+            return Ok("ECU accepted the clear request (OBD-II Mode 04)".into());
+        }
+        if r.first() == Some(&0x7F) && refusal.is_none() {
+            refusal = Some(clear_refusal(r.get(2).copied().unwrap_or(0)));
         }
     }
-    Err(M3cError::NoResponse("ECU did not acknowledge DTC clear".into()))
+    match refusal {
+        Some(why) => Err(M3cError::Protocol(format!("ECU refused to clear fault codes: {}", why))),
+        None => Err(M3cError::NoResponse("ECU did not answer the clear request".into())),
+    }
 }
 
 /// Trigger a KWP2000 Service Actuator Test or ECU Power Relay Off.
@@ -512,5 +491,37 @@ pub fn run_service_action(
         )))
     } else {
         Ok(format!("Unexpected reply: {:02X?}", resp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwp18_reply_is_count_then_three_byte_records() {
+        let r = [0x58, 0x02, 0x01, 0x22, 0x60, 0x11, 0x07, 0x20];
+        let d = parse_kwp18(&r);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].pcode, "P0122");
+        assert_eq!(d[0].status, Some(0x60));
+        assert_eq!(d[1].pcode, "P1107");
+        assert_eq!(d[1].status, Some(0x20));
+    }
+
+    #[test]
+    fn kwp18_ignores_bytes_past_the_count_and_empty_slots() {
+        // count says 1; trailing bytes and FFFF / 0000 fillers are not codes
+        assert_eq!(parse_kwp18(&[0x58, 0x01, 0x01, 0x22, 0x60, 0x03, 0x51, 0x60]).len(), 1);
+        assert!(parse_kwp18(&[0x58, 0x02, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]).is_empty());
+        assert!(parse_kwp18(&[0x58, 0x00]).is_empty());
+        assert!(parse_kwp18(&[0x7F, 0x18, 0x12]).is_empty());
+    }
+
+    #[test]
+    fn obd03_reply_with_and_without_count() {
+        assert_eq!(parse_obd03(&[0x43, 0x01, 0x01, 0x22])[0].pcode, "P0122");
+        assert_eq!(parse_obd03(&[0x43, 0x01, 0x22])[0].pcode, "P0122");
+        assert!(parse_obd03(&[0x43, 0x00]).is_empty());
     }
 }
