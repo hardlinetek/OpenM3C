@@ -3,7 +3,7 @@
 //! Emulates a real 2021 KTM 300 XC-W TPI M3C ECU (`KM557EU2125101` / `QH251010`):
 //! - Passive broadcast frames `0x6B1` (RPM, TPS) and `0x6B3` (Coolant Temp, Faults)
 //! - OBD-II Mode `01` PIDs
-//! - KWP2000 `0x1A` ECU IDs, `0x18`/`0x14` Fault Codes, `0x30` Actuator Tests, `0x11 0x02` Reset
+//! - KWP2000 `0x1A` ECU IDs, `0x30` Actuator Tests, `0x11 0x02` Reset
 //! - Full `M3C-Flasher-2.3` `CONNECT` (Seed 1, 36 RAM blocks, Seed 2), `READ` (256 KB), and `WRITE`
 
 use std::collections::VecDeque;
@@ -20,7 +20,6 @@ pub struct M3cSimulator {
     flash: Vec<u8>,
     vin: String,
     cal_id: String,
-    dtcs: Vec<u16>,
     rx_queue: VecDeque<CanFrame>,
     pending_isotp_cf: VecDeque<[u8; 8]>,
     in_flash_mode: bool,
@@ -74,8 +73,6 @@ impl M3cSimulator {
             flash,
             vin,
             cal_id,
-            // Start with 2 realistic sample TPI codes so the user can test Read & Clear Codes
-            dtcs: vec![0x0122, 0x1107],
             rx_queue: VecDeque::new(),
             pending_isotp_cf: VecDeque::new(),
             in_flash_mode: false,
@@ -167,7 +164,7 @@ impl M3cSimulator {
         ));
         self.rx_queue.push_back(CanFrame::new(
             CAN_ID_BCAST_CLT_FLT,
-            [0, 0, 0, 0, 0, self.dtcs.len() as u8, clt + 40, 0],
+            [0, 0, 0, 0, 0, 0, clt + 40, 0],
         ));
     }
 
@@ -356,7 +353,7 @@ impl M3cSimulator {
                 let t = self.start_time.elapsed().as_secs_f32();
                 let pid = req[1];
                 let rep: Option<Vec<u8>> = match pid {
-                    0x01 => Some(vec![0x41, 0x01, (if self.dtcs.is_empty() { 0 } else { 0x80 }) | (self.dtcs.len() as u8), 0, 0, 0]),
+                    0x01 => Some(vec![0x41, 0x01, 0, 0, 0, 0]),
                     0x04 => Some(vec![0x41, 0x04, 58]),
                     0x05 => Some(vec![0x41, 0x05, 76 + 40]),
                     0x0B => Some(vec![0x41, 0x0B, (92.0 + 6.0 * (t * 0.9).sin()) as u8]),
@@ -383,31 +380,6 @@ impl M3cSimulator {
                 if let Some(r) = rep {
                     self.enqueue_isotp_reply(&r);
                 }
-            }
-            0x18 => {
-                let mut rep = vec![0x58, self.dtcs.len() as u8];
-                for &c in &self.dtcs {
-                    rep.push((c >> 8) as u8);
-                    rep.push((c & 0xFF) as u8);
-                    rep.push(0x60);
-                }
-                self.enqueue_isotp_reply(&rep);
-            }
-            0x03 => {
-                let mut rep = vec![0x43, self.dtcs.len() as u8];
-                for &c in &self.dtcs {
-                    rep.push((c >> 8) as u8);
-                    rep.push((c & 0xFF) as u8);
-                }
-                self.enqueue_isotp_reply(&rep);
-            }
-            0x14 => {
-                self.dtcs.clear();
-                self.enqueue_isotp_reply(&[0x54]);
-            }
-            0x04 => {
-                self.dtcs.clear();
-                self.enqueue_isotp_reply(&[0x44]);
             }
             0x30 if req.len() >= 3 => {
                 self.enqueue_isotp_reply(&[0x70, req[1], req[2]]);
@@ -466,7 +438,7 @@ impl CanTransport for M3cSimulator {
 mod tests {
     use super::*;
     use m3c_core::checksum::verify_checksums;
-    use m3c_core::diagnostics::{clear_dtcs, read_dtcs, run_service_action, ServiceAction};
+    use m3c_core::diagnostics::{run_service_action, ServiceAction};
     use m3c_core::flasher::{M3cFlasher, WriteOptions};
     use m3c_core::M3cError;
 
@@ -499,7 +471,7 @@ mod tests {
             .and_then(|p| std::fs::read(p).ok());
         let mut sim = M3cSimulator::new(bin.clone());
 
-        // 1. Safe info + DTCs + Clear + Service test
+        // 1. Safe info + service test
         let info = M3cFlasher::read_info_only(&mut sim).unwrap();
         assert_eq!(info.vin.len(), 17);
         if bin.is_none() {
@@ -511,12 +483,6 @@ mod tests {
             assert_eq!(info.version, "QH251010");
             assert_eq!(info.date, "15.04.21");
         }
-        let dtcs = read_dtcs(&mut sim).unwrap();
-        assert_eq!(dtcs.len(), 2);
-        assert_eq!(dtcs[0].pcode, "P0122");
-        assert_eq!(dtcs[0].blink_code, Some(6));
-        clear_dtcs(&mut sim).unwrap();
-        assert!(read_dtcs(&mut sim).unwrap().is_empty());
         let svc = run_service_action(&mut sim, ServiceAction::FuelPump, false).unwrap();
         assert!(svc.contains("OK"));
 
