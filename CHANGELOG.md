@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+Removes the fault-code and EEPROM buttons. Nothing in the read, write or Identify path changed.
+
+### Removed
+- **Read DTC** and **Clear DTC**, with the fault-code functions behind them. Read DTC merged the answers to several different requests and listed codes that were not stored (16 in one report).
+- The greyed-out **Read EEPROM** and **Write EEPROM** buttons. They were placeholders that never did anything on the M3C.
+
 ## 0.4.1
 
 Wording fix only. Nothing in the read, write or Identify path changed.
