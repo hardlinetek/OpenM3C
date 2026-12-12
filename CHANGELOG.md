@@ -5,7 +5,7 @@
 Wording fix only. Nothing in the read, write or Identify path changed.
 
 ### Write
-- The log line for a write without **Rewrite boot code** now says "Writing Section 1 (maps and application). The boot code is checked and not rewritten". The old line, "Section 2/boot only if unchanged", read as if the boot code was written.
+- The log line for a write without **Rewrite boot code** now says "Writing Section 1 (maps and application). The boot code is left as it is". The old line, "Section 2/boot only if unchanged", read as if the boot code was written.
 
 0.4.0 was confirmed on a real ECU: a write with and without the boot code, the read-back check after each, and the battery voltage reading.
 
