@@ -1138,7 +1138,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                     if opts.include_boot_section {
                                         "Writing 256 KB flash (Sections 1 and 2, including the boot code) — DO NOT disconnect power!"
                                     } else {
-                                        "Writing Section 1 (maps and application). The boot code is checked and not rewritten — DO NOT disconnect power!"
+                                        "Writing Section 1 (maps and application). The boot code is left as it is — DO NOT disconnect power!"
                                     },
                                 );
                                 let etx_p = etx.clone();
