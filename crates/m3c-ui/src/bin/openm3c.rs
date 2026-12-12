@@ -1197,7 +1197,7 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                                             }
                                             Err(e) => {
                                                 let msg = format!(
-                                                    "The write finished but could not be verified: {}. Do NOT turn off the ignition. Try Read to check the ECU, or run Write again.",
+                                                    "The write completed (the ECU acknowledged every block), but the read-back check could not run: {}. To check the ECU: click Read and compare the file, or click Release ECU, turn the ignition off for 5 seconds and on, then click Identify.",
                                                     e
                                                 );
                                                 log(&etx, &ctx, LogLevel::Error, &msg);

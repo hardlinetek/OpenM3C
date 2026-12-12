@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+Fixes the read-back check after a write.
+
+### Write
+- The read-back check no longer fails with "Verify Could Not Run ... Reauth NB1". On a real ECU, the check started while the ECU was still restarting after the write, so the ECU did not answer. OpenM3C now retries for about 9 seconds while the ECU restarts, and falls back to a full reconnect if it still gets no answer. The same fix applies to a Read started right after a Write.
+- If the check still cannot run, the message now says that the write itself completed and how to check the ECU. The old text said not to turn the ignition off, which the situation did not call for.
+
+The retry timing is based on one report from a real ECU and tested against the simulator. It has not been re-run on hardware yet.
+
 ## 0.3.2
 
 Packaging only. Nothing in the read, write or Identify path changed.
@@ -58,7 +68,7 @@ Safety release. Nothing here changes the CAN protocol that was ported from M3C-F
 - An unreadable key store is renamed to `openm3c_keys.json.corrupt-<date>` and reported, instead of being silently replaced.
 - **Save .bin** stores the file's own seed/key pair, never a key typed into the box.
 - Choosing a file to write no longer replaces the key box or the opened `.bin`.
-- Keys are hidden in logs and CAN traces by default (Settings â†’ Show 4-byte ECU keys).
+- Keys are hidden in logs and CAN traces by default (Settings → Show 4-byte ECU keys).
 
 ### Other
 - Check / Fix CRC shows its result in a popup (all valid, or which headers were fixed and where the corrected copy was saved), reports read, repair and save errors, and is disabled while busy.
