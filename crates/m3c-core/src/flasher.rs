@@ -1015,7 +1015,7 @@ impl M3cFlasher {
             }
             if !cmp.mismatched_blocks.is_empty() {
                 return Err(M3cError::Protocol(format!(
-                    "The image changes {} block(s) of Section 2 (system/boot, first at 0x{:04X}). Writing it is only recoverable with a BDM programmer if interrupted. Tick 'Include boot section' to write it anyway (nothing was changed on ECU).",
+                    "The image changes {} block(s) of Section 2 (system/boot, first at 0x{:04X}). Writing it is only recoverable with a BDM programmer if interrupted. Tick 'Rewrite boot code' to write it anyway (nothing was changed on ECU).",
                     cmp.mismatched_blocks.len(),
                     cmp.mismatched_blocks[0]
                 )));

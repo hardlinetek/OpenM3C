@@ -3082,7 +3082,7 @@ impl eframe::App for OpenM3cApp {
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut pw.include_boot,
-                        "Include boot section (Section 2). Leave off unless your file changes it.",
+                        "Rewrite boot code (not needed for map edits)",
                     );
                     if pw.include_boot {
                         ui.label(
@@ -3093,7 +3093,7 @@ impl eframe::App for OpenM3cApp {
                         );
                     } else {
                         ui.label(
-                            RichText::new("Section 2 will be compared with the ECU first and skipped if unchanged.")
+                            RichText::new("The boot code (Section 2) will be compared with the ECU first and skipped if unchanged.")
                                 .size(11.5),
                         );
                     }
