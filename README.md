@@ -31,6 +31,9 @@ Open-source **Continental M3C CAN ECU flasher** for KTM, Husqvarna, and GasGas 2
   - **Boot section protection**: Section 2 (pages `0x7E`/`0x7F`, boot code) is compared with the ECU and skipped when unchanged. Rewriting it needs an explicit opt-in.
   - Writes are refused below **12.0 V** when the adapter reports supply voltage.
   - Window close guard during active flash operations and automatic session logs.
+- **Tune Editor** (new in 0.5):
+  - Adjusts Fuel, Ignition and Oil in a `.bin` on a grid of engine speed against load, within fixed limits, and saves a new file with its checksums repaired. See [Tune Editor](#tune-editor).
+  - Only edits software that has been verified against a map definition and a real dump; everything else is refused unchanged.
 - **User-Managed 4-Byte ECU Security Key (Static Key Only)**:
   - Continental M3C ECUs store a static per-ECU 4-byte Seed (`0x3FE58..0x3FE5B`) and 4-byte Key (`0x3FE5C..0x3FE5F`).
   - **OpenM3C does not currently implement the Continental seed-key algorithm and bundles no ECU keys.** Unlocking an ECU requires providing its static 4-byte key — either by clicking **Open .bin...** on an existing 256 KB read of that ECU (shown with a red `Unsaved` status until saved to `openm3c_keys.json`) or by entering the 4-byte key manually.
@@ -38,6 +41,49 @@ Open-source **Continental M3C CAN ECU flasher** for KTM, Husqvarna, and GasGas 2
   - Keys are hidden in logs and CAN traces unless you turn on **Settings → Show 4-byte ECU keys**, so logs are safe to share.
 
 ---
+
+## Tune Editor
+
+**Tune Editor** in the top bar opens a 256 KB `.bin` and adjusts Fuel, Ignition
+and Oil on a grid of engine speed against load. It works on files; no ECU
+needs to be connected. Saving makes a new `EDIT_<name>.bin` with its checksums
+repaired, and never changes the file you opened.
+
+| Channel | Maps changed | Unit | Limit per cell |
+|---|---|---|---|
+| Fuel | Lambda Setpoint `0x8410`, `0x8578` (throttle x RPM, one per map switch) | percent fuel | -10 to +25 |
+| Ignition | `0x7AA5`, `0x7CFD` (air mass x RPM, one per map switch) | degrees, in steps of 0.47 | -9.4 (retard) to +2.8 (advance) |
+| Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
+
+Fuel is changed through the lambda target; the
+airflow maps (`0x9000`, `0x8A76`) are left alone. Each map's own RPM and load
+axes are read from the file, so a grid column lands on the map cells at that
+engine speed. Less fuel, less oil and more advance are the directions that
+damage a two-stroke, which is why those limits are the tighter ones.
+
+An edited tune remembers how it was made, in an `.adj` file beside it: the
+tune it started from and the grid that was applied. Opening an edited tune
+shows the values already entered, and saving applies the whole grid to the
+starting tune again. So the numbers, and the limits, are totals against the
+starting tune: changing +5 to +7 gives +7, not +12. Keep the `.adj` file with
+its tune. The format is shared with the TouchM3C handheld.
+
+The editor only changes software that has been verified against a map
+definition and a real dump. The list is explicit; nothing is matched by pattern:
+
+| Software | Verified calibration ids |
+|---|---|
+| 2021+ 300 | `KM557EU2125101`, `102`, `103`, `104` |
+| 2021+ 250 | `KM555EU2125101`, `KM555EU2125103` |
+| 2020 300 | `KM557EU2025001`, `KM557EU2025002` |
+
+Before a file opens, four things are checked: its calibration id is on that
+list; the program checksum stored at offset `0x4` is that family's (`0xD52F`
+for 2021+, `0x5196` for 2020); the program code really sums to it; and the
+axes of every edited map read cleanly. Anything else is refused with the
+reason and left unchanged, though it can still be written and checked as
+usual. To add software, verify a dump of that exact software and add its id to
+`VERIFIED_SOFTWARE` in `crates/m3c-core/src/maps.rs`.
 
 ## How Unlock Works
 

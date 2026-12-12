@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+Adds a tune editor. Nothing in the read, write or Identify path changed.
+
+### Tune Editor (new)
+- **Tune Editor** in the top bar, beside **Check / Fix CRC**, opens a `.bin` and adjusts Fuel, Ignition and Oil on a grid of engine speed against load. It works on files and does not need an ECU connected.
+- Saving makes a new file (`EDIT_<name>.bin`) with its checksums repaired. The file you opened is never changed.
+- **Fuel** is changed through the Lambda Setpoint maps (`0x8410`, `0x8578`), in percent. The airflow maps (`0x9000`, `0x8A76`) are not touched.
+- **Ignition** is changed in degrees, in steps of 0.47, in both map-switch tables (`0x7AA5`, `0x7CFD`).
+- **Oil** is changed in percent in the oil injection map (`0xA4C8`).
+- Each map's own RPM and load axes are read from the file, so a column labelled 7k lands on the map cells at 7000 RPM. The rows show the real throttle or air-mass values.
+- Limits per cell: fuel -10 to +25 %, ignition -9.4 (retard) to +2.8 (advance) degrees, oil -10 to +110 %.
+- An edited tune remembers how it was made, in an `.adj` file beside it. Opening an edited tune shows the values already entered, and saving applies them to the starting tune again, so adjustments and limits are totals and do not stack. If the starting tune is not in the same folder, the editor asks where it is.
+
+### Verified software only
+- The editor only changes software that has been checked against a map definition and a real dump: `KM557EU2125101` to `104`, `KM555EU2125101`, `KM555EU2125103`, `KM557EU2025001` and `KM557EU2025002`. Nothing is matched by pattern, so other models, older software and later releases are refused until they are verified.
+- Before it opens, the whole file is checked: the calibration id, the program checksum, the program code itself (recomputed), and the axes of every map the editor changes. A refusal says which check failed, and the file is not changed.
+- A tune the editor will not open can still be written to an ECU and checked as before.
+
+The editor is the same engine as the TouchM3C handheld, with the same definitions, limits and `.adj` format, so a tune edited on one can be adjusted on the other. It has not been tried on a bike yet: flash an edited tune only with the original file to hand.
+
 ## 0.4.3
 
 Display fix only. Nothing in the read, write or Identify path changed.
