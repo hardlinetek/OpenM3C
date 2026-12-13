@@ -32,9 +32,9 @@ use m3c_core::share::{
 use m3c_core::maps::{
     advance_table, apply_cells_in, cell_load_values, cell_map_values, cell_max_in,
     cell_rpm_values, cells_from_overlay_in, channel_info, edit_cells_in, load_row_values,
-    max_adjustment_in, rpm_col_values, snap_adjustment, snap_cell_in, spike_cells,
+    max_adjustment_in, min_adjustment_in, rpm_col_values, snap_adjustment, snap_cell_in, spike_cells,
     spike_threshold, verified_software_list, AdjustMode, ApplyStats, CellGrid, CellOp, CellRect,
-    Channel, IgnRange, GRID_COUNT, GRID_SLOTS, LOAD_LABELS,
+    widest_adjustment, Channel, LimitRange, GRID_COUNT, GRID_SLOTS, LOAD_LABELS,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1258,7 +1258,7 @@ struct TuneEditorUi {
     /// anything has been entered that closing would lose.
     opened_grids: [m3c_core::maps::Overlay; GRID_COUNT],
     opened_cells: [Option<CellGrid>; GRID_COUNT],
-    opened_range: IgnRange,
+    opened_range: LimitRange,
     /// The label being typed for a shared adjustment, while that form is open.
     share_form: Option<ShareForm>,
     /// The engine speed of each column, and the load of each row, of the
@@ -1632,7 +1632,7 @@ fn shared_preview_text(adj: &SharedAdjustment, target_software: &str, replaces_v
     }
     if adj.expert {
         text.push_str(
-            "\n\nIGNITION PAST THE STANDARD LIMITS: this file needs the expert ignition range. \
+            "\n\nVALUES PAST THE STANDARD LIMITS: this file needs the expert range. \
              You will be asked about it next.",
         );
     }
@@ -1655,17 +1655,19 @@ fn shared_preview_text(adj: &SharedAdjustment, target_software: &str, replaces_v
     text
 }
 
-/// Shown before the expert ignition range is put in force.
-const EXPERT_IGNITION_WARNING: &str = "The expert range allows up to 15 degrees of ignition \
-advance at low engine speed and 21 degrees between 6000 and 7000 RPM. The standard range allows \
-10 and 14.\n\n\
-Nothing here says those values are safe on your engine. Too much advance causes detonation, and \
-detonation destroys pistons.\n\n\
-The limit above 9250 RPM (3 degrees) is the same in both ranges.\n\n\
-Use the expert ignition range?";
+/// Shown before the expert range is put in force.
+const EXPERT_RANGE_WARNING: &str = "The expert range widens the limits in the directions that \
+damage a two-stroke:\n\n\
+  Fuel: down to -14 % (standard -10 %)\n\
+  Oil: down to -28 % (standard -10 %), and up to +200 % (standard +140 %)\n\
+  Ignition: up to 15 degrees of advance at low engine speed and 21 degrees between 6000 and \
+7000 RPM (standard 10 and 14)\n\n\
+Nothing here says these values are safe on your engine. Too little fuel or oil seizes it; too \
+much advance causes detonation, which destroys pistons.\n\n\
+Use the expert range?";
 
 /// The ignition limits of a range, in one line, from its table.
-fn ignition_limits_text(range: IgnRange) -> String {
+fn ignition_limits_text(range: LimitRange) -> String {
     let def = channel_info(Channel::Ignition);
     let points: Vec<String> = advance_table(range)
         .iter()
@@ -1901,7 +1903,7 @@ fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map
             ui.add(
                 egui::DragValue::new(&mut ed.set_value)
                     .speed(0.2)
-                    .range(def.min_adj..=def.max_adj)
+                    .range(min_adjustment_in(ch, ed.session.range)..=widest_adjustment(ch, ed.session.range))
                     .fixed_decimals(0)
                     .suffix(unit_suffix(ch)),
             );
@@ -2057,10 +2059,10 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 .color(dim),
             );
             // Stays on screen while the wider ignition limits are in force.
-            if ed.session.range == IgnRange::Expert {
+            if ed.session.range == LimitRange::Expert {
                 ui.label(
                     RichText::new(
-                        "EXPERT IGNITION RANGE: up to 21\u{00B0} of advance is allowed. Engine damage can result.",
+                        "EXPERT RANGE: less fuel, less oil and more ignition advance are allowed. Engine damage can result.",
                     )
                     .strong()
                     .color(Color32::from_rgb(185, 25, 20)),
@@ -2214,7 +2216,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                                         [cell_width, 22.0],
                                         egui::DragValue::new(v)
                                             .speed(def.step_small as f64 * 0.2)
-                                            .range(def.min_adj..=top)
+                                            .range(min_adjustment_in(ch, range)..=top)
                                             .fixed_decimals(decimals)
                                             .suffix(unit_suffix(ch)),
                                     )
@@ -2247,20 +2249,21 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             } else {
                 format!(
                     "Limits: {}{unit} to {}{unit} per cell.",
-                    format_adjustment(ch, def.min_adj),
-                    format_adjustment(ch, def.max_adj),
+                    format_adjustment(ch, min_adjustment_in(ch, ed.session.range)),
+                    format_adjustment(ch, widest_adjustment(ch, ed.session.range)),
                     unit = unit_suffix(ch)
                 )
             };
             ui.label(RichText::new(limits).color(dim).small());
-            // The wider ignition limits are a choice, made with a warning.
-            if ch == Channel::Ignition {
-                let mut expert = ed.session.range == IgnRange::Expert;
+            // The wider limits are a choice, made with a warning. It covers
+            // all three tabs.
+            {
+                let mut expert = ed.session.range == LimitRange::Expert;
                 if ui
-                    .checkbox(&mut expert, "Expert ignition range (more advance allowed)")
+                    .checkbox(&mut expert, "Expert range (wider limits on fuel, oil and ignition)")
                     .on_hover_text(
-                        "Allows about half as much advance again in the mid-range. You are \
-                         warned first. Applies to both ignition maps.",
+                        "Allows less fuel, less oil, more oil and more ignition advance than \
+                         the standard limits. You are warned first.",
                     )
                     .changed()
                 {
@@ -2336,32 +2339,32 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
     match expert_wanted {
         Some(true) => {
             let go = rfd::MessageDialog::new()
-                .set_title("Expert ignition range")
+                .set_title("Expert range")
                 .set_level(rfd::MessageLevel::Warning)
-                .set_description(EXPERT_IGNITION_WARNING)
+                .set_description(EXPERT_RANGE_WARNING)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show()
                 == rfd::MessageDialogResult::Yes;
             if go {
-                ed.session.set_ignition_range(IgnRange::Expert);
+                ed.session.set_range(LimitRange::Expert);
             }
         }
         Some(false) => {
             // Going back pulls in every value past the standard limits.
-            let past = ed.session.ignition_values_past(IgnRange::Standard);
+            let past = ed.session.values_past(LimitRange::Standard);
             let go = past == 0
                 || rfd::MessageDialog::new()
-                    .set_title("Expert ignition range")
+                    .set_title("Expert range")
                     .set_level(rfd::MessageLevel::Warning)
                     .set_description(format!(
-                        "{past} ignition value(s) are past the standard limits and will be \
+                        "{past} value(s) are past the standard limits and will be \
                          pulled back to them.\n\nGo back to the standard range?"
                     ))
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show()
                     == rfd::MessageDialogResult::Yes;
             if go {
-                ed.session.set_ignition_range(IgnRange::Standard);
+                ed.session.set_range(LimitRange::Standard);
             }
         }
         None => {}
@@ -2370,7 +2373,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
         // Everything back to nothing entered, in the Simple view.
         ed.session.grids = Default::default();
         ed.session.cells = Default::default();
-        ed.session.set_ignition_range(IgnRange::Standard);
+        ed.session.set_range(LimitRange::Standard);
         ed.selection = None;
     } else if zero_map {
         ed.session.grids[slot] = Default::default();
@@ -3551,11 +3554,11 @@ impl OpenM3cApp {
         // range, which is only put in force if the user agrees to it.
         let allow_expert = adj.expert
             && rfd::MessageDialog::new()
-                .set_title("Expert ignition range")
+                .set_title("Expert range")
                 .set_level(rfd::MessageLevel::Warning)
                 .set_description(format!(
-                    "This shared adjustment holds ignition advance past the standard limits.\n\n\
-                     {EXPERT_IGNITION_WARNING}\n\nIf you answer No, its ignition values are \
+                    "This shared adjustment holds values past the standard limits.\n\n\
+                     {EXPERT_RANGE_WARNING}\n\nIf you answer No, those values are \
                      pulled back to the standard limits and the rest is loaded."
                 ))
                 .set_buttons(rfd::MessageButtons::YesNo)
@@ -4852,7 +4855,7 @@ mod tests {
             stock_maps: true,
             grids: Default::default(),
             cells: Default::default(),
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
         };
         let mut ed = TuneEditorUi::new(session);
         assert!(!ed.has_unsaved_changes());
@@ -4911,20 +4914,20 @@ mod tests {
         assert!(detailed_spike_summary(&ed.session).contains("Ignition Map 2: 5 cell(s)"));
         // The limits line comes from the range's table, and the expert range
         // draws with its warning line.
-        let standard = ignition_limits_text(IgnRange::Standard);
+        let standard = ignition_limits_text(LimitRange::Standard);
         assert!(standard.contains("-26\u{00B0} retard") && standard.contains("5250: +10\u{00B0}"));
         assert!(standard.contains("7000: +14\u{00B0}") && standard.contains("9250: +3\u{00B0}"));
         assert!(!standard.contains("+21"));
-        assert!(ignition_limits_text(IgnRange::Expert).contains("6000: +21\u{00B0}"));
-        ed.session.set_ignition_range(IgnRange::Expert);
+        assert!(ignition_limits_text(LimitRange::Expert).contains("6000: +21\u{00B0}"));
+        ed.session.set_range(LimitRange::Expert);
         assert!(ed.has_unsaved_changes());
         let ctx = egui::Context::default();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             draw_tune_editor(ctx, &mut ed);
         });
         assert!(!out.shapes.is_empty());
-        assert_eq!(ed.session.range, IgnRange::Expert);
-        assert!(EXPERT_IGNITION_WARNING.contains("21 degrees"));
+        assert_eq!(ed.session.range, LimitRange::Expert);
+        assert!(EXPERT_RANGE_WARNING.contains("21 degrees") && EXPERT_RANGE_WARNING.contains("-28 %"));
         assert_eq!(format_cell_adjustment(0.0), "0");
         assert_eq!(format_cell_adjustment(3.0), "+3");
         assert_eq!(format_cell_adjustment(-2.4), "-2.4");
@@ -4945,7 +4948,7 @@ mod tests {
             stock_maps: false,
             grids: Default::default(),
             cells: Default::default(),
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
         };
         let mut ed = TuneEditorUi::new(session);
         ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
@@ -5043,7 +5046,7 @@ mod tests {
             stock_maps: true,
             grids,
             cells: Default::default(),
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
         };
         let mut ed = TuneEditorUi::new(session);
         assert!(!ed.has_unsaved_changes()); // as opened, with its earlier values

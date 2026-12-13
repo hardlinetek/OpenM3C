@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::EditSession;
 use crate::maps::{
-    cell_dims, cell_rpm_values, channel_info, clamp_adjustment, editor_maps_fingerprint,
-    extract_bin_cal_id, identify_cal_id, max_adjustment_in, snap_cell_in, CellGrid, Channel,
-    EditRecord, IgnRange, Overlay, RawGrid, GRID_COUNT, GRID_SLOTS,
+    cell_dims, cell_rpm_values, channel_info, editor_maps_fingerprint, extract_bin_cal_id,
+    identify_cal_id, max_adjustment_in, min_adjustment_in, snap_cell_in, CellGrid, Channel,
+    EditRecord, LimitRange, Overlay, RawGrid, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -67,8 +67,8 @@ pub struct SharedAdjustment {
     /// The Detailed grid of each map that has one, indexed like `grids`. A
     /// map with one is made from it and its coarse grid is not applied.
     pub cells: [Option<CellGrid>; GRID_COUNT],
-    /// True if an ignition value in it is past the standard limits, so it
-    /// needs the expert range ([`IgnRange::Expert`]) to load in full. Written
+    /// True if a value in it is outside the standard limits, so it
+    /// needs the expert range ([`LimitRange::Expert`]) to load in full. Written
     /// as `"expert": true`, and only then.
     pub expert: bool,
 }
@@ -286,10 +286,13 @@ impl SharedAdjustment {
 
 /// Hold every value of a Detailed grid to the limits of its own cell. Returns
 /// how many values were past them.
-fn hold_cells(ch: Channel, rpm: &[f32], grid: &mut CellGrid, range: IgnRange) -> usize {
+fn hold_cells(ch: Channel, rpm: &[f32], grid: &mut CellGrid, range: LimitRange) -> usize {
     let mut reduced = 0;
     for (i, v) in grid.v.iter_mut().enumerate() {
-        let held = clamp_adjustment(ch, *v).min(max_adjustment_in(ch, rpm[i % grid.rpms], range));
+        let held = v.clamp(
+            min_adjustment_in(ch, range),
+            max_adjustment_in(ch, rpm[i % grid.rpms], range),
+        );
         if held != *v {
             reduced += 1;
         }
@@ -366,8 +369,7 @@ impl EditSession {
             app: clean_label(app, MAX_LABEL_CHARS),
             // Marked as expert only if a value really is past the standard
             // limits, so a tune that stays inside them loads anywhere.
-            expert: self.range == IgnRange::Expert
-                && self.ignition_values_past(IgnRange::Standard) > 0,
+            expert: self.range == LimitRange::Expert && self.values_past(LimitRange::Standard) > 0,
             grids,
             cells,
         })
@@ -400,7 +402,7 @@ impl EditSession {
     /// the editor's whole numbers and held to its limits. Nothing is written:
     /// the tune is saved from the editor as usual.
     ///
-    /// A file marked expert holds ignition values past the standard limits.
+    /// A file marked expert holds values past the standard limits.
     /// With `allow_expert` (only after the user has been warned and has
     /// agreed) the expert range is put in force and they load in full;
     /// without it they are pulled back to the standard limits and counted.
@@ -411,9 +413,9 @@ impl EditSession {
     ) -> Result<LoadReport> {
         self.check_shared(adj)?;
         let range = if adj.expert && allow_expert {
-            IgnRange::Expert
+            LimitRange::Expert
         } else {
-            IgnRange::Standard
+            LimitRange::Standard
         };
         let mut reduced = 0;
         let mut grids = adj.grids;
@@ -482,7 +484,7 @@ mod tests {
             stock_maps: stock,
             grids: [Overlay::default(); GRID_COUNT],
             cells: Default::default(),
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
         }
     }
 
@@ -494,16 +496,16 @@ mod tests {
         // Inside the standard limits, a tune made in the expert range is an
         // ordinary file.
         let mut author = session("KM557EU2125103", 120, true);
-        author.set_ignition_range(IgnRange::Expert);
+        author.set_range(LimitRange::Expert);
         author.grids[ign].adj[1][3] = 12.0; // 7000 RPM: standard allows 14
-        assert_eq!(author.ignition_values_past(IgnRange::Standard), 0);
+        assert_eq!(author.values_past(LimitRange::Standard), 0);
         let plain = author.share("a", "", "", "t").unwrap();
         assert!(!plain.expert && !plain.to_json().contains("expert"));
 
         // Past them, it is marked.
         author.grids[ign].adj[1][3] = 20.0;
         author.grids[ign].adj[0][0] = 15.0;
-        assert_eq!(author.ignition_values_past(IgnRange::Standard), 2);
+        assert_eq!(author.values_past(LimitRange::Standard), 2);
         let adj = author.share("a", "", "", "t").unwrap();
         assert!(adj.expert);
         let text = adj.to_json();
@@ -515,7 +517,7 @@ mod tests {
         let mut rider = session("KM557EU2125104", 120, true);
         let rep = rider.load_shared(&read, false).unwrap();
         assert_eq!(rep.reduced, 2);
-        assert_eq!(rider.range, IgnRange::Standard);
+        assert_eq!(rider.range, LimitRange::Standard);
         assert_eq!(
             (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
             (14.0, 10.0)
@@ -524,7 +526,7 @@ mod tests {
         let mut rider = session("KM557EU2125104", 120, true);
         let rep = rider.load_shared(&read, true).unwrap();
         assert_eq!(rep.reduced, 0);
-        assert_eq!(rider.range, IgnRange::Expert);
+        assert_eq!(rider.range, LimitRange::Expert);
         assert_eq!(
             (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
             (20.0, 15.0)
@@ -534,19 +536,19 @@ mod tests {
             author.build().unwrap().image[0x6950..0xBBF0]
         );
         // Going back to the standard range pulls the values back.
-        rider.set_ignition_range(IgnRange::Standard);
+        rider.set_range(LimitRange::Standard);
         assert_eq!(
             (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
             (14.0, 10.0)
         );
-        assert_eq!(rider.ignition_values_past(IgnRange::Standard), 0);
+        assert_eq!(rider.values_past(LimitRange::Standard), 0);
         // Agreeing does nothing for a file that is not marked: a hand-edited
         // file cannot get past the standard limits by leaving the mark off.
         let mut unmarked = read.clone();
         unmarked.expert = false;
         let mut rider = session("KM557EU2125104", 120, true);
         assert_eq!(rider.load_shared(&unmarked, true).unwrap().reduced, 2);
-        assert_eq!(rider.range, IgnRange::Standard);
+        assert_eq!(rider.range, LimitRange::Standard);
         // Even marked, nothing gets past the expert limits.
         let mut over = read.clone();
         over.grids[ign].adj[0][5] = 21.0; // 11000 RPM: 3 in both ranges
@@ -554,12 +556,40 @@ mod tests {
         assert_eq!(rider.load_shared(&over, true).unwrap().reduced, 1);
         assert_eq!(rider.grids[ign].adj[0][5], 3.0);
 
+        // Fuel and oil follow the same rule: less of either past the standard
+        // limits, or oil past +140 %, needs the expert range.
+        let mut lean = session("KM557EU2125103", 120, true);
+        lean.set_range(LimitRange::Expert);
+        lean.grids[Channel::Fuel.grid_index(1)].adj[2][2] = -14.0;
+        lean.grids[Channel::Oil.grid_index(0)].adj[0][0] = -28.0;
+        lean.grids[Channel::Oil.grid_index(0)].adj[5][7] = 200.0;
+        lean.grids[Channel::Oil.grid_index(0)].adj[3][3] = 140.0; // standard allows this
+        assert_eq!(lean.values_past(LimitRange::Standard), 3);
+        let lj = lean.share("l", "", "", "t").unwrap();
+        assert!(lj.expert);
+        let mut rider = session("KM557EU2125103", 120, true);
+        assert_eq!(rider.load_shared(&lj, false).unwrap().reduced, 3);
+        assert_eq!(rider.grids[Channel::Fuel.grid_index(1)].adj[2][2], -10.0);
+        let oil = rider.grids[Channel::Oil.grid_index(0)];
+        assert_eq!(
+            (oil.adj[0][0], oil.adj[5][7], oil.adj[3][3]),
+            (-10.0, 140.0, 140.0)
+        );
+        let mut rider = session("KM557EU2125103", 120, true);
+        assert_eq!(rider.load_shared(&lj, true).unwrap().reduced, 0);
+        let oil = rider.grids[Channel::Oil.grid_index(0)];
+        assert_eq!((oil.adj[0][0], oil.adj[5][7]), (-28.0, 200.0));
+        rider.set_range(LimitRange::Standard);
+        let oil = rider.grids[Channel::Oil.grid_index(0)];
+        assert_eq!((oil.adj[0][0], oil.adj[5][7]), (-10.0, 140.0));
+        assert_eq!(rider.grids[Channel::Fuel.grid_index(1)].adj[2][2], -10.0);
+
         // Detailed cells follow the same rule.
         let mut d = session("KM557EU2125103", 120, true);
-        d.set_ignition_range(IgnRange::Expert);
+        d.set_range(LimitRange::Expert);
         d.make_detailed(Channel::Ignition, 0).unwrap();
         d.cells[ign].as_mut().unwrap().set(0, 17, 21.0); // 6000 RPM
-        assert_eq!(d.ignition_values_past(IgnRange::Standard), 1);
+        assert_eq!(d.values_past(LimitRange::Standard), 1);
         let dj = d.share("d", "", "", "t").unwrap();
         assert!(dj.expert);
         let mut rider = session("KM557EU2125103", 120, true);

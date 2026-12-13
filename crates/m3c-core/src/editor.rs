@@ -13,8 +13,8 @@ use crate::checksum::fix_checksums;
 use crate::maps::{
     apply_cells_in, apply_overlay_in, cell_rpm_values, cells_from_overlay_in, check_editable,
     coarse_grid_from_even_rows, has_stock_maps, image_fingerprint, max_adjustment_in,
-    oil_grid_from_older, snap_cell_in, ApplyStats, CellGrid, Channel, EcuSoftware, EditRecord,
-    IgnRange, OilLayout, Overlay, GRID_COUNT, GRID_SLOTS,
+    min_adjustment_in, oil_grid_from_older, snap_cell_in, ApplyStats, CellGrid, Channel,
+    EcuSoftware, EditRecord, LimitRange, OilLayout, Overlay, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -67,9 +67,9 @@ pub struct EditSession {
     /// indexed like `grids`. Such a map is made from this grid alone; its
     /// coarse grid is kept only so the map can be put back to the Simple view.
     pub cells: [Option<CellGrid>; GRID_COUNT],
-    /// Which ignition limits are in force. The expert range is only ever set
+    /// Which limits are in force. The expert range is only ever set
     /// by the caller, after the user has been warned and has agreed.
-    pub range: IgnRange,
+    pub range: LimitRange,
 }
 
 /// The result of [`open_for_editing`].
@@ -166,7 +166,10 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
             };
             if rpm.len() == grid.rpms {
                 for (i, v) in grid.v.iter_mut().enumerate() {
-                    *v = v.min(max_adjustment_in(ch, rpm[i % grid.rpms], rec.range));
+                    *v = v.clamp(
+                        min_adjustment_in(ch, rec.range),
+                        max_adjustment_in(ch, rpm[i % grid.rpms], rec.range),
+                    );
                 }
             }
         }
@@ -204,7 +207,7 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
         stock_maps,
         grids: [Overlay::default(); GRID_COUNT],
         cells: Default::default(),
-        range: IgnRange::Standard,
+        range: LimitRange::Standard,
     })))
 }
 
@@ -221,7 +224,7 @@ pub struct BuiltTune {
     base_fp: u32,
     grids: [Overlay; GRID_COUNT],
     cells: [Option<CellGrid>; GRID_COUNT],
-    range: IgnRange,
+    range: LimitRange,
 }
 
 impl EditSession {
@@ -260,21 +263,21 @@ impl EditSession {
         })
     }
 
-    /// How many ignition values are past the limits of `range` (they would
-    /// be pulled back if that range were put in force).
-    pub fn ignition_values_past(&self, range: IgnRange) -> usize {
-        let ch = Channel::Ignition;
-        let rpm = cell_rpm_values(&self.base, self.software, ch).unwrap_or_default();
+    /// How many values are outside the limits of `range` (they would be
+    /// pulled back if that range were put in force).
+    pub fn values_past(&self, range: LimitRange) -> usize {
         let mut n = 0;
-        for map in 0..ch.map_count() {
+        for (ch, map) in GRID_SLOTS {
             let slot = ch.grid_index(map);
+            let low = min_adjustment_in(ch, range);
             match &self.cells[slot] {
                 Some(cells) => {
+                    let rpm = cell_rpm_values(&self.base, self.software, ch).unwrap_or_default();
                     for (i, &v) in cells.v.iter().enumerate() {
                         let top = rpm
                             .get(i % cells.rpms.max(1))
                             .map_or(0.0, |&r| max_adjustment_in(ch, r, range));
-                        if v > top {
+                        if v > top || v < low {
                             n += 1;
                         }
                     }
@@ -283,7 +286,7 @@ impl EditSession {
                     for row in self.grids[slot].adj.iter().take(ch.load_rows()) {
                         for (col, &v) in row.iter().enumerate().take(ch.rpm_cols()) {
                             if snap_cell_in(ch, col, v, range)
-                                < snap_cell_in(ch, col, v, IgnRange::Expert)
+                                != snap_cell_in(ch, col, v, LimitRange::Expert)
                             {
                                 n += 1;
                             }
@@ -295,25 +298,25 @@ impl EditSession {
         n
     }
 
-    /// Put `range` in force for ignition. Going to the standard range pulls
-    /// back every ignition value that is past it. The caller must have warned
-    /// the user before choosing [`IgnRange::Expert`].
-    pub fn set_ignition_range(&mut self, range: IgnRange) {
+    /// Put `range` in force. Going to the standard range pulls back every
+    /// value that is outside it. The caller must have warned the user before
+    /// choosing [`LimitRange::Expert`].
+    pub fn set_range(&mut self, range: LimitRange) {
         self.range = range;
-        let ch = Channel::Ignition;
-        let rpm = cell_rpm_values(&self.base, self.software, ch).unwrap_or_default();
-        for map in 0..ch.map_count() {
+        for (ch, map) in GRID_SLOTS {
             let slot = ch.grid_index(map);
-            for row in self.grids[slot].adj.iter_mut() {
-                for (col, v) in row.iter_mut().enumerate() {
-                    *v = v.min(crate::maps::cell_max_in(ch, col, range));
+            let low = min_adjustment_in(ch, range);
+            for row in self.grids[slot].adj.iter_mut().take(ch.load_rows()) {
+                for (col, v) in row.iter_mut().enumerate().take(ch.rpm_cols()) {
+                    *v = v.clamp(low, crate::maps::cell_max_in(ch, col, range));
                 }
             }
             if let Some(cells) = &mut self.cells[slot] {
+                let rpm = cell_rpm_values(&self.base, self.software, ch).unwrap_or_default();
                 let rpms = cells.rpms.max(1);
                 for (i, v) in cells.v.iter_mut().enumerate() {
                     if let Some(&r) = rpm.get(i % rpms) {
-                        *v = v.min(max_adjustment_in(ch, r, range));
+                        *v = v.clamp(low, max_adjustment_in(ch, r, range));
                     }
                 }
             }
@@ -468,11 +471,11 @@ mod tests {
         let dir = temp_dir("expert");
         let (stock_path, _) = stock_tune(&dir, "ORIG_BIKE.bin");
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
-        assert_eq!(s.range, IgnRange::Standard);
+        assert_eq!(s.range, LimitRange::Standard);
         let slot = Channel::Ignition.grid_index(0);
         s.grids[slot].adj[0][3] = 21.0; // the 7000 RPM column
         let standard = s.build().unwrap().image;
-        s.set_ignition_range(IgnRange::Expert);
+        s.set_range(LimitRange::Expert);
         // Putting the expert range in force does not change a value.
         assert_eq!(s.grids[slot].adj[0][3], 21.0);
         let built = s.build().unwrap();
@@ -486,14 +489,14 @@ mod tests {
         let text = std::fs::read_to_string(record_path(&out)).unwrap();
         assert!(text.contains("\"expert\":true") && text.contains("\"v\":5"));
         let again = ready(open_for_editing(&out, None).unwrap());
-        assert_eq!(again.range, IgnRange::Expert);
+        assert_eq!(again.range, LimitRange::Expert);
         assert_eq!(again.grids[slot].adj[0][3], 21.0);
         assert_eq!(again.build().unwrap().image, built.image);
 
         // A record that is not marked is held to the standard limits.
         std::fs::write(record_path(&out), text.replace(",\"expert\":true", "")).unwrap();
         let plain = ready(open_for_editing(&out, None).unwrap());
-        assert_eq!(plain.range, IgnRange::Standard);
+        assert_eq!(plain.range, LimitRange::Standard);
         assert_eq!(plain.grids[slot].adj[0][3], 14.0);
         let _ = std::fs::remove_dir_all(&dir);
     }

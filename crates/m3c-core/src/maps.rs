@@ -402,7 +402,9 @@ const OIL_TABLES_2020: [TableDef; 1] = [OIL_TABLE];
 
 // Limits and steps are the same for every verified software. The tighter side
 // of each limit is the direction that damages a two-stroke: less fuel, less
-// oil, more advance.
+// oil, more advance. The limits in these definitions are the widest of all
+// (the expert range); what a range allows is given by min_adjustment_in() and
+// max_adjustment_in().
 const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
     ChannelDef {
         channel: Channel::Fuel,
@@ -410,8 +412,8 @@ const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
         mode: AdjustMode::FuelViaLambda,
         unit_per_raw: LAMBDA_PER_RAW,
         raw_offset: LAMBDA_AT_ZERO,
-        min_adj: -10.0,
-        max_adj: 25.0,
+        min_adj: FUEL_LEAN_EXPERT,
+        max_adj: FUEL_RICH_LIMIT,
         step_small: 1.0,
         step_large: 5.0,
         unit: "%",
@@ -423,7 +425,7 @@ const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
 }
 
 // Entered in whole degrees: up to 26 of retard, and of advance up to a limit
-// that depends on engine speed and on the range in use (see IgnRange). The
+// that depends on engine speed and on the range in use (see LimitRange). The
 // limits here are the widest of all; a cell's own limit is applied on top.
 // The map stores steps of 0.46875 deg, so each value is applied as the
 // nearest whole number of steps: 1 deg is 2 steps (0.94 deg), 3 deg is 6
@@ -456,8 +458,8 @@ const fn oil_def(tables: &'static [TableDef]) -> ChannelDef {
         mode: AdjustMode::Percent,
         unit_per_raw: 0.0,
         raw_offset: 0.0,
-        min_adj: -10.0,
-        max_adj: 110.0,
+        min_adj: OIL_LESS_EXPERT,
+        max_adj: OIL_MORE_EXPERT,
         step_small: 1.0,
         step_large: 5.0,
         unit: "%",
@@ -561,19 +563,47 @@ pub fn channel_info(ch: Channel) -> &'static ChannelDef {
 /// that damages a two-stroke, so the most is allowed in the mid-range and
 /// the least at the top.
 ///
-/// * [`IgnRange::Standard`]: up to 10 degrees to 5250 RPM, 14 from 5500 to
+/// * [`LimitRange::Standard`]: up to 10 degrees to 5250 RPM, 14 from 5500 to
 ///   7000, 10 from 7500 to 8500, 7 at 9000 and 3 from 9250 up.
-/// * [`IgnRange::Expert`]: up to 15 degrees to 5000 RPM, 21 from 6000 to
+/// * [`LimitRange::Expert`]: up to 15 degrees to 5000 RPM, 21 from 6000 to
 ///   7000, 20 at 7500, 14 at 8000, and the same 7 and 3 at the top. It is
 ///   only used when the user has asked for it and been warned.
 ///
 /// Between the listed speeds the limit moves in a straight line. Retard is
 /// limited to 26 degrees at any speed in both.
+///
+/// Fuel and oil follow the same two ranges. More fuel (to +30 %) and more oil
+/// (to +140 %) are the safe direction and are in the standard range. Less
+/// fuel and less oil are the direction that seizes a two-stroke: the standard
+/// range stops at -10 % of each, and the expert range goes to -14 % of fuel
+/// and -28 % of oil, and to +200 % of oil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IgnRange {
+pub enum LimitRange {
     #[default]
     Standard,
     Expert,
+}
+
+/// More fuel, in both ranges; less fuel, in each.
+pub const FUEL_RICH_LIMIT: f32 = 30.0;
+pub const FUEL_LEAN_STANDARD: f32 = -10.0;
+pub const FUEL_LEAN_EXPERT: f32 = -14.0;
+/// More oil and less oil, in each range.
+pub const OIL_MORE_STANDARD: f32 = 140.0;
+pub const OIL_MORE_EXPERT: f32 = 200.0;
+pub const OIL_LESS_STANDARD: f32 = -10.0;
+pub const OIL_LESS_EXPERT: f32 = -28.0;
+
+/// The most that may be taken from a cell of `ch` in `range` (a negative
+/// number): less fuel, less oil, or ignition retard.
+pub fn min_adjustment_in(ch: Channel, range: LimitRange) -> f32 {
+    match (ch, range) {
+        (Channel::Fuel, LimitRange::Standard) => FUEL_LEAN_STANDARD,
+        (Channel::Fuel, LimitRange::Expert) => FUEL_LEAN_EXPERT,
+        (Channel::Oil, LimitRange::Standard) => OIL_LESS_STANDARD,
+        (Channel::Oil, LimitRange::Expert) => OIL_LESS_EXPERT,
+        (Channel::Ignition, _) => IGN_RETARD_LIMIT,
+    }
 }
 
 const IGN_ADVANCE_STANDARD: [(f32, f32); 7] = [
@@ -602,19 +632,22 @@ pub const IGN_RETARD_LIMIT: f32 = -26.0;
 
 /// The advance limit of a range as (engine speed, degrees) points: the first
 /// holds for every lower speed and the last for every higher one.
-pub fn advance_table(range: IgnRange) -> &'static [(f32, f32)] {
+pub fn advance_table(range: LimitRange) -> &'static [(f32, f32)] {
     match range {
-        IgnRange::Standard => &IGN_ADVANCE_STANDARD,
-        IgnRange::Expert => &IGN_ADVANCE_EXPERT,
+        LimitRange::Standard => &IGN_ADVANCE_STANDARD,
+        LimitRange::Expert => &IGN_ADVANCE_EXPERT,
     }
 }
 
 /// The most that may be added to a cell of `ch` at engine speed `rpm` in
 /// `range`. Only Ignition depends on the speed and the range; the others have
 /// one upper limit.
-pub fn max_adjustment_in(ch: Channel, rpm: f32, range: IgnRange) -> f32 {
-    if ch != Channel::Ignition {
-        return channel_info(ch).max_adj;
+pub fn max_adjustment_in(ch: Channel, rpm: f32, range: LimitRange) -> f32 {
+    match (ch, range) {
+        (Channel::Fuel, _) => return FUEL_RICH_LIMIT,
+        (Channel::Oil, LimitRange::Standard) => return OIL_MORE_STANDARD,
+        (Channel::Oil, LimitRange::Expert) => return OIL_MORE_EXPERT,
+        (Channel::Ignition, _) => {}
     }
     let table = advance_table(range);
     let (first, last) = (table[0], table[table.len() - 1]);
@@ -632,13 +665,13 @@ pub fn max_adjustment_in(ch: Channel, rpm: f32, range: IgnRange) -> f32 {
 
 /// [`max_adjustment_in`] the standard range.
 pub fn max_adjustment_at(ch: Channel, rpm: f32) -> f32 {
-    max_adjustment_in(ch, rpm, IgnRange::Standard)
+    max_adjustment_in(ch, rpm, LimitRange::Standard)
 }
 
 /// The most that may be added anywhere in `range`.
-pub fn widest_adjustment(ch: Channel, range: IgnRange) -> f32 {
+pub fn widest_adjustment(ch: Channel, range: LimitRange) -> f32 {
     if ch != Channel::Ignition {
-        return channel_info(ch).max_adj;
+        return max_adjustment_in(ch, 0.0, range);
     }
     advance_table(range)
         .iter()
@@ -647,27 +680,27 @@ pub fn widest_adjustment(ch: Channel, range: IgnRange) -> f32 {
 
 /// The upper limit of a grid cell in column `col` of `ch`. Fuel and Ignition
 /// columns are at [`RPM_NODES`]; Oil has one limit for every cell.
-pub fn cell_max_in(ch: Channel, col: usize, range: IgnRange) -> f32 {
+pub fn cell_max_in(ch: Channel, col: usize, range: LimitRange) -> f32 {
     match RPM_NODES.get(col) {
         Some(&rpm) if !ch.rows_on_map() => max_adjustment_in(ch, rpm, range),
-        _ => channel_info(ch).max_adj,
+        _ => max_adjustment_in(ch, 0.0, range),
     }
 }
 
 /// [`cell_max_in`] the standard range.
 pub fn cell_max(ch: Channel, col: usize) -> f32 {
-    cell_max_in(ch, col, IgnRange::Standard)
+    cell_max_in(ch, col, LimitRange::Standard)
 }
 
 /// Round a grid value in column `col` to what the editor works in and keep
 /// it inside that cell's limits.
-pub fn snap_cell_in(ch: Channel, col: usize, value: f32, range: IgnRange) -> f32 {
-    snap_adjustment(ch, value).min(cell_max_in(ch, col, range))
+pub fn snap_cell_in(ch: Channel, col: usize, value: f32, range: LimitRange) -> f32 {
+    snap_adjustment(ch, value).clamp(min_adjustment_in(ch, range), cell_max_in(ch, col, range))
 }
 
 /// [`snap_cell_in`] the standard range.
 pub fn snap_cell(ch: Channel, col: usize, value: f32) -> f32 {
-    snap_cell_in(ch, col, value, IgnRange::Standard)
+    snap_cell_in(ch, col, value, LimitRange::Standard)
 }
 
 /// Keep a grid value inside the channel's widest limits (see [`cell_max`]
@@ -1101,7 +1134,7 @@ pub fn cells_from_overlay(
     ch: Channel,
     ov: &Overlay,
 ) -> Option<CellGrid> {
-    cells_from_overlay_in(image, sw, ch, ov, IgnRange::Standard)
+    cells_from_overlay_in(image, sw, ch, ov, LimitRange::Standard)
 }
 
 /// [`cells_from_overlay`] with the limits of `range`.
@@ -1110,7 +1143,7 @@ pub fn cells_from_overlay_in(
     sw: EcuSoftware,
     ch: Channel,
     ov: &Overlay,
-    range: IgnRange,
+    range: LimitRange,
 ) -> Option<CellGrid> {
     let (loads, rpms) = cell_dims(ch)?;
     let def = channel_def(sw, ch);
@@ -1126,8 +1159,10 @@ pub fn cells_from_overlay_in(
     for (l, &load) in load_axis.iter().enumerate() {
         let load_n = load_position(&row_loads, load);
         for (r, &rpm) in rpm_axis.iter().enumerate() {
-            let v = sample_overlay(ov, grid_rows, rpm_to_grid(rpm), load_n)
-                .clamp(def.min_adj, max_adjustment_in(ch, rpm, range));
+            let v = sample_overlay(ov, grid_rows, rpm_to_grid(rpm), load_n).clamp(
+                min_adjustment_in(ch, range),
+                max_adjustment_in(ch, rpm, range),
+            );
             out.set(l, r, v);
         }
     }
@@ -1168,15 +1203,17 @@ pub fn cell_map_values(image: &[u8], sw: EcuSoftware, ch: Channel, map: usize) -
 /// Round a Detailed value to the editor's whole numbers and keep it inside
 /// the limits of a cell at engine speed `rpm`.
 pub fn snap_cell_value(ch: Channel, rpm: f32, value: f32) -> f32 {
-    snap_cell_value_in(ch, rpm, value, IgnRange::Standard)
+    snap_cell_value_in(ch, rpm, value, LimitRange::Standard)
 }
 
 /// [`snap_cell_value`] with the limits of `range`.
-pub fn snap_cell_value_in(ch: Channel, rpm: f32, value: f32, range: IgnRange) -> f32 {
+pub fn snap_cell_value_in(ch: Channel, rpm: f32, value: f32, range: LimitRange) -> f32 {
     let def = channel_info(ch);
     let v = if value.is_finite() { value } else { 0.0 };
-    ((v / def.step_small).round() * def.step_small)
-        .clamp(def.min_adj, max_adjustment_in(ch, rpm, range))
+    ((v / def.step_small).round() * def.step_small).clamp(
+        min_adjustment_in(ch, range),
+        max_adjustment_in(ch, rpm, range),
+    )
 }
 
 /// A block of cells of a Detailed grid, corners included.
@@ -1222,7 +1259,7 @@ pub enum CellOp {
 /// (`rpm_axis` is [`cell_rpm_values`]). A block that does not fit the grid is
 /// left alone.
 pub fn edit_cells(grid: &mut CellGrid, ch: Channel, rpm_axis: &[f32], rect: CellRect, op: CellOp) {
-    edit_cells_in(grid, ch, rpm_axis, rect, op, IgnRange::Standard)
+    edit_cells_in(grid, ch, rpm_axis, rect, op, LimitRange::Standard)
 }
 
 /// [`edit_cells`] with the limits of `range`.
@@ -1232,7 +1269,7 @@ pub fn edit_cells_in(
     rpm_axis: &[f32],
     rect: CellRect,
     op: CellOp,
-    range: IgnRange,
+    range: LimitRange,
 ) {
     if rect.load1 >= grid.loads
         || rect.rpm1 >= grid.rpms
@@ -1358,7 +1395,7 @@ fn apply_table(
     t: &TableDef,
     ov: &Overlay,
     cells: Option<&CellGrid>,
-    range: IgnRange,
+    range: LimitRange,
     stats: &mut ApplyStats,
 ) {
     // Where each of the table's RPM and load breakpoints falls on the grid.
@@ -1408,7 +1445,7 @@ fn apply_table(
             // Never past the limits, which for ignition advance depend on the
             // engine speed of this cell of the map.
             .clamp(
-                def.min_adj,
+                min_adjustment_in(def.channel, range),
                 max_adjustment_in(def.channel, rpm_axis[rpm_idx], range),
             );
             if value == 0.0 {
@@ -1471,7 +1508,7 @@ pub fn apply_overlay(
     map: usize,
     ov: &Overlay,
 ) -> Result<ApplyStats> {
-    apply_grid(image, ch, map, ov, None, IgnRange::Standard)
+    apply_grid(image, ch, map, ov, None, LimitRange::Standard)
 }
 
 /// [`apply_overlay`] with the limits of `range`.
@@ -1480,7 +1517,7 @@ pub fn apply_overlay_in(
     ch: Channel,
     map: usize,
     ov: &Overlay,
-    range: IgnRange,
+    range: LimitRange,
 ) -> Result<ApplyStats> {
     apply_grid(image, ch, map, ov, None, range)
 }
@@ -1494,7 +1531,7 @@ pub fn apply_cells(
     map: usize,
     cells: &CellGrid,
 ) -> Result<ApplyStats> {
-    apply_cells_in(image, ch, map, cells, IgnRange::Standard)
+    apply_cells_in(image, ch, map, cells, LimitRange::Standard)
 }
 
 /// [`apply_cells`] with the limits of `range`.
@@ -1503,7 +1540,7 @@ pub fn apply_cells_in(
     ch: Channel,
     map: usize,
     cells: &CellGrid,
-    range: IgnRange,
+    range: LimitRange,
 ) -> Result<ApplyStats> {
     if cell_dims(ch) != Some((cells.loads, cells.rpms)) || cells.v.len() != cells.loads * cells.rpms
     {
@@ -1521,7 +1558,7 @@ fn apply_grid(
     map: usize,
     ov: &Overlay,
     cells: Option<&CellGrid>,
-    range: IgnRange,
+    range: LimitRange,
 ) -> Result<ApplyStats> {
     let software = check_editable(image)?;
     let def = channel_def(software, ch);
@@ -1603,7 +1640,7 @@ pub struct EditRecord {
     pub cells: [Option<CellGrid>; GRID_COUNT],
     /// Which ignition limits the values were entered under. Written as
     /// `"expert": true`, and only when it is the expert range.
-    pub range: IgnRange,
+    pub range: LimitRange,
     /// How the oil grid is laid out. Anything but [`OilLayout::MapCells`]
     /// must be converted before it is used.
     pub oil_layout: OilLayout,
@@ -1675,7 +1712,7 @@ impl From<EditRecord> for RawEditRecord {
             fuel2c: r.cells[1].as_ref().map(CellGrid::to_rows),
             ign1c: r.cells[2].as_ref().map(CellGrid::to_rows),
             ign2c: r.cells[3].as_ref().map(CellGrid::to_rows),
-            expert: r.range == IgnRange::Expert,
+            expert: r.range == LimitRange::Expert,
             fuel1: rows(Channel::Fuel, 0),
             fuel2: rows(Channel::Fuel, 1),
             ign1: rows(Channel::Ignition, 0),
@@ -1739,9 +1776,9 @@ impl TryFrom<RawEditRecord> for EditRecord {
             grids,
             cells,
             range: if r.expert {
-                IgnRange::Expert
+                LimitRange::Expert
             } else {
-                IgnRange::Standard
+                LimitRange::Standard
             },
             oil_layout,
             coarse_rows_even: version < EditRecord::VERSION,
@@ -1784,8 +1821,10 @@ impl EditRecord {
             // holds the in-between values that view gave each cell.
             if let Some(g) = &mut self.cells[ch.grid_index(map)] {
                 for v in g.v.iter_mut() {
-                    *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 })
-                        .min(widest_adjustment(ch, self.range));
+                    *v = (if v.is_finite() { *v } else { 0.0 }).clamp(
+                        min_adjustment_in(ch, self.range),
+                        widest_adjustment(ch, self.range),
+                    );
                 }
             }
         }
@@ -1933,10 +1972,31 @@ mod tests {
 
     #[test]
     fn limits_hold_at_the_grid_and_when_applying() {
-        assert_eq!(clamp_adjustment(Channel::Fuel, 500.0), 25.0);
-        assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -10.0);
-        assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 110.0);
-        assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -10.0);
+        // The widest limits of all (the expert range).
+        assert_eq!(clamp_adjustment(Channel::Fuel, 500.0), 30.0);
+        assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -14.0);
+        assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 200.0);
+        assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -28.0);
+        // What each range allows. More fuel and more oil are the safe
+        // direction; less of either is held tighter in the standard range.
+        use LimitRange::{Expert, Standard};
+        assert_eq!(min_adjustment_in(Channel::Fuel, Standard), -10.0);
+        assert_eq!(min_adjustment_in(Channel::Fuel, Expert), -14.0);
+        assert_eq!(max_adjustment_in(Channel::Fuel, 3000.0, Standard), 30.0);
+        assert_eq!(max_adjustment_in(Channel::Fuel, 3000.0, Expert), 30.0);
+        assert_eq!(min_adjustment_in(Channel::Oil, Standard), -10.0);
+        assert_eq!(min_adjustment_in(Channel::Oil, Expert), -28.0);
+        assert_eq!(max_adjustment_in(Channel::Oil, 3000.0, Standard), 140.0);
+        assert_eq!(max_adjustment_in(Channel::Oil, 3000.0, Expert), 200.0);
+        assert_eq!(min_adjustment_in(Channel::Ignition, Standard), -26.0);
+        assert_eq!(min_adjustment_in(Channel::Ignition, Expert), -26.0);
+        assert_eq!(snap_cell(Channel::Fuel, 2, -50.0), -10.0);
+        assert_eq!(snap_cell_in(Channel::Fuel, 2, -50.0, Expert), -14.0);
+        assert_eq!(snap_cell(Channel::Oil, 7, 500.0), 140.0);
+        assert_eq!(snap_cell_in(Channel::Oil, 7, 500.0, Expert), 200.0);
+        assert_eq!(snap_cell(Channel::Oil, 0, -50.0), -10.0);
+        assert_eq!(snap_cell_in(Channel::Oil, 0, -50.0, Expert), -28.0);
+        assert_eq!(cell_max_in(Channel::Oil, 7, Expert), 200.0);
         assert_eq!(clamp_adjustment(Channel::Ignition, 30.0), 21.0); // advance, at its widest
         assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -26.0); // retard
                                                                        // Ignition advance is limited by engine speed. The standard range:
@@ -1971,7 +2031,7 @@ mod tests {
             (11000.0, 3.0),
         ] {
             assert_eq!(
-                max_adjustment_in(Channel::Ignition, rpm, IgnRange::Expert),
+                max_adjustment_in(Channel::Ignition, rpm, LimitRange::Expert),
                 deg,
                 "{rpm}"
             );
@@ -1980,45 +2040,46 @@ mod tests {
         for rpm in (1000..=11000).step_by(50) {
             let r = rpm as f32;
             assert!(
-                max_adjustment_in(Channel::Ignition, r, IgnRange::Expert)
+                max_adjustment_in(Channel::Ignition, r, LimitRange::Expert)
                     >= max_adjustment_at(Channel::Ignition, r)
             );
         }
         assert_eq!(
-            widest_adjustment(Channel::Ignition, IgnRange::Standard),
+            widest_adjustment(Channel::Ignition, LimitRange::Standard),
             14.0
         );
         assert_eq!(
-            widest_adjustment(Channel::Ignition, IgnRange::Expert),
+            widest_adjustment(Channel::Ignition, LimitRange::Expert),
             IGN_ADVANCE_WIDEST
         );
-        assert_eq!(widest_adjustment(Channel::Oil, IgnRange::Expert), 110.0);
-        assert_eq!(max_adjustment_at(Channel::Fuel, 11000.0), 25.0);
+        assert_eq!(widest_adjustment(Channel::Oil, LimitRange::Expert), 200.0);
+        assert_eq!(widest_adjustment(Channel::Oil, LimitRange::Standard), 140.0);
+        assert_eq!(max_adjustment_at(Channel::Fuel, 11000.0), 30.0);
         assert_eq!(
-            max_adjustment_in(Channel::Fuel, 6000.0, IgnRange::Expert),
-            25.0
+            max_adjustment_in(Channel::Fuel, 6000.0, LimitRange::Expert),
+            30.0
         );
         let cols: Vec<f32> = (0..6).map(|c| cell_max(Channel::Ignition, c)).collect();
         assert_eq!(cols, [10.0, 10.0, 10.0, 14.0, 7.0, 3.0]);
         let cols: Vec<f32> = (0..6)
-            .map(|c| cell_max_in(Channel::Ignition, c, IgnRange::Expert))
+            .map(|c| cell_max_in(Channel::Ignition, c, LimitRange::Expert))
             .collect();
         assert_eq!(cols, [15.0, 15.0, 15.0, 21.0, 7.0, 3.0]);
-        assert_eq!(cell_max(Channel::Oil, 7), 110.0);
+        assert_eq!(cell_max(Channel::Oil, 7), 140.0);
         assert_eq!(snap_cell(Channel::Ignition, 2, 12.4), 10.0);
         assert_eq!(
-            snap_cell_in(Channel::Ignition, 2, 12.4, IgnRange::Expert),
+            snap_cell_in(Channel::Ignition, 2, 12.4, LimitRange::Expert),
             12.0
         );
         assert_eq!(snap_cell(Channel::Ignition, 5, 9.4), 3.0);
         assert_eq!(snap_cell(Channel::Ignition, 3, -30.0), -26.0);
-        assert_eq!(snap_cell(Channel::Fuel, 5, 99.0), 25.0);
+        assert_eq!(snap_cell(Channel::Fuel, 5, 99.0), 30.0);
         // Typed values are snapped to what can be stored.
         assert_eq!(snap_adjustment(Channel::Ignition, 0.9375), 1.0);
         assert_eq!(snap_adjustment(Channel::Ignition, -9.375), -9.0);
         assert_eq!(snap_adjustment(Channel::Ignition, 2.8125), 3.0);
         assert_eq!(snap_adjustment(Channel::Fuel, 4.6), 5.0);
-        assert_eq!(snap_adjustment(Channel::Fuel, 99.0), 25.0);
+        assert_eq!(snap_adjustment(Channel::Fuel, 99.0), 30.0);
 
         // A value past the limit that reaches apply_overlay anyway is clamped
         // too: fuel can be leaned by 10 % at most, never cut.
@@ -2030,6 +2091,34 @@ mod tests {
         assert_eq!(buf[0x8410], 156); // lambda 1.000 / 0.9 = 1.111 -> raw 156
         assert!((st.min_applied + 10.0).abs() < 0.3);
         assert_eq!(st.limited, 0);
+        // The expert range goes to 14 % less fuel, and no further.
+        let mut buf = std_buf();
+        fill_table(&mut buf, &fuel.tables[0], 128);
+        let st = apply_overlay_in(&mut buf, Channel::Fuel, 0, &uniform(-100.0), Expert).unwrap();
+        assert_eq!(buf[0x8410], 170); // lambda 1.000 / 0.86 = 1.163 -> raw 170
+        assert!((st.min_applied + 14.0).abs() < 0.3);
+        // More fuel stops at 30 % in both.
+        for range in [Standard, Expert] {
+            let mut buf = std_buf();
+            fill_table(&mut buf, &fuel.tables[0], 128);
+            let st = apply_overlay_in(&mut buf, Channel::Fuel, 0, &uniform(99.0), range).unwrap();
+            assert!((st.max_applied - 30.0).abs() < 0.5, "{}", st.max_applied);
+        }
+        // Oil: +140 % and -10 % in the standard range, +200 % and -28 % in
+        // the expert one.
+        let oil = channel_info(Channel::Oil);
+        let get16 = |b: &[u8], off: usize| ((b[off] as u32) << 8) | b[off + 1] as u32;
+        for (range, ask, raw) in [
+            (Standard, 999.0, 2400),
+            (Expert, 999.0, 3000),
+            (Standard, -99.0, 900),
+            (Expert, -99.0, 720),
+        ] {
+            let mut buf = std_buf();
+            fill_table(&mut buf, &oil.tables[0], 1000);
+            apply_overlay_in(&mut buf, Channel::Oil, 0, &uniform(ask), range).unwrap();
+            assert_eq!(get16(&buf, 0xA4C8), raw, "{range:?} {ask}");
+        }
     }
 
     /// Ignition is stored as raw * 0.46875 - 30 degrees, so it is moved in
@@ -2300,7 +2389,7 @@ mod tests {
             Channel::Ignition,
             0,
             &uniform(21.0),
-            IgnRange::Expert,
+            LimitRange::Expert,
         )
         .unwrap();
         assert_eq!(steps(&img, 14), 32); // 5000 RPM: 15 deg
@@ -2640,7 +2729,7 @@ mod tests {
             &rpm,
             all,
             CellOp::Set(30.0),
-            IgnRange::Expert,
+            LimitRange::Expert,
         );
         assert_eq!((x.get(0, 0), x.get(0, 17), x.get(0, 29)), (15.0, 21.0, 3.0));
         // Retard stops at the limit; whole numbers only.
@@ -2711,7 +2800,7 @@ mod tests {
             result_fp: 2,
             grids: [Overlay::default(); GRID_COUNT],
             cells,
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
             oil_layout: OilLayout::MapCells,
             coarse_rows_even: false,
         };
@@ -2730,11 +2819,11 @@ mod tests {
         // when it is the expert one.
         assert!(!text.contains("expert"));
         let mut wide = rec.clone();
-        wide.range = IgnRange::Expert;
+        wide.range = LimitRange::Expert;
         let wide_text = serde_json::to_string(&wide).unwrap();
         assert!(wide_text.contains("\"expert\":true"));
         let mut wide_back: EditRecord = serde_json::from_str(&wide_text).unwrap();
-        assert_eq!(wide_back.range, IgnRange::Expert);
+        assert_eq!(wide_back.range, LimitRange::Expert);
         wide_back.clamp_to_limits();
         assert_eq!(wide_back.cells[3].as_ref().unwrap().get(0, 0), 21.0);
 
@@ -2762,7 +2851,7 @@ mod tests {
             grids,
             oil_layout: OilLayout::MapCells,
             cells: Default::default(),
-            range: IgnRange::Standard,
+            range: LimitRange::Standard,
             coarse_rows_even: false,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
@@ -2863,7 +2952,7 @@ mod tests {
             (old.grids[2].adj[1][1], old.grids[2].adj[1][2]),
             (1.0, -9.0)
         );
-        assert_eq!(wild.grids[4].adj[0][0], 110.0);
+        assert_eq!(wild.grids[4].adj[0][0], 140.0);
     }
 
     /// Runs the engine over real dumps, when a folder of them is supplied:

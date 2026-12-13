@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.2
+
+Wider fuel and oil limits on the safe side, and the expert range now covers fuel and oil. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **More fuel to +30 % (was +25 %) and more oil to +140 % (was +110 %).** Both are the safe direction.
+- **Less fuel and less oil stay at -10 %** in the standard range. They are the direction that seizes a two-stroke, and the editor changes the lambda target only, not the other fuelling tables.
+- **The expert range now covers all three tabs.** With it on: fuel down to -14 %, oil down to -28 % and up to +200 %, and the ignition advance it already allowed. The checkbox is shown on every tab, and its warning lists all of them. As before it is off by default, is kept in the tune's record, and a shared adjustment that needs it asks before it loads.
+- OpenM3C 0.7.1 and earlier hold fuel and oil from these files to their own older limits, as described under 0.7.1.
+
 ## 0.7.1
 
 New ignition limits by engine speed, and an expert range behind a warning. Nothing in the read, write or Identify path changed.
