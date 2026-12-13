@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, coarse_grid_from_even_rows, image_fingerprint,
+    apply_overlay, check_editable, coarse_grid_from_even_rows, has_stock_maps, image_fingerprint,
     oil_grid_from_older, ApplyStats, Channel, EcuSoftware, EditRecord, OilLayout, Overlay,
     GRID_COUNT, GRID_SLOTS,
 };
@@ -56,6 +56,10 @@ pub struct EditSession {
     pub software: EcuSoftware,
     /// True when an edited tune was opened: the grids hold what was entered before.
     pub readjusting: bool,
+    /// True if the starting tune still has the factory fuel, ignition and oil
+    /// maps. If not, it was tuned before, and the values entered here are
+    /// added on top of that tune: the caller must warn the user.
+    pub stock_maps: bool,
     /// One grid per map, indexed by [`crate::maps::Channel::grid_index`].
     pub grids: [Overlay; GRID_COUNT],
 }
@@ -141,12 +145,14 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
                     })?;
             }
         }
+        let stock_maps = has_stock_maps(&base).unwrap_or(false);
         return Ok(OpenOutcome::Ready(Box::new(EditSession {
             opened_path: path.to_path_buf(),
             base_path,
             base,
             software,
             readjusting: true,
+            stock_maps,
             grids,
         })));
     }
@@ -162,12 +168,14 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
     }
 
     let software = check_editable(&opened)?;
+    let stock_maps = has_stock_maps(&opened).unwrap_or(false);
     Ok(OpenOutcome::Ready(Box::new(EditSession {
         opened_path: path.to_path_buf(),
         base_path: path.to_path_buf(),
         base: opened,
         software,
         readjusting: false,
+        stock_maps,
         grids: [Overlay::default(); GRID_COUNT],
     })))
 }
