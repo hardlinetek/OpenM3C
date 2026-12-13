@@ -24,15 +24,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::EditSession;
 use crate::maps::{
-    channel_info, editor_maps_fingerprint, extract_bin_cal_id, identify_cal_id, snap_cell, Channel,
+    cell_dims, cell_rpm_values, channel_info, clamp_adjustment, editor_maps_fingerprint,
+    extract_bin_cal_id, identify_cal_id, max_adjustment_at, snap_cell, CellGrid, Channel,
     EditRecord, Overlay, RawGrid, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
 /// The file extension of a shared adjustment.
 pub const SHARED_EXTENSION: &str = "m3cadj";
-/// The version of the shared file this editor reads and writes.
+/// The version of the shared file this editor writes for an adjustment with
+/// no Detailed grid. Editors from before the Detailed view read it too.
 pub const SHARED_VERSION: u32 = 1;
+/// The version it writes for an adjustment that has a Detailed grid.
+pub const SHARED_CELLS_VERSION: u32 = 2;
 const FORMAT: &str = "m3c-adjustment";
 /// A shared file is a few kilobytes; anything much larger is not one.
 pub const MAX_SHARED_BYTES: usize = 64 * 1024;
@@ -60,6 +64,9 @@ pub struct SharedAdjustment {
     pub app: String,
     /// One grid per map, indexed by [`Channel::grid_index`].
     pub grids: [Overlay; GRID_COUNT],
+    /// The Detailed grid of each map that has one, indexed like `grids`. A
+    /// map with one is made from it and its coarse grid is not applied.
+    pub cells: [Option<CellGrid>; GRID_COUNT],
 }
 
 /// The file as it is written.
@@ -84,6 +91,15 @@ struct RawShared {
     ign1: RawGrid,
     ign2: RawGrid,
     oil: RawGrid,
+    // Version 2: the Detailed grid of each map that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel1c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel2c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign1c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign2c: Option<RawGrid>,
 }
 
 /// Cut a label from a shared file down to short plain text: no control
@@ -109,10 +125,23 @@ impl SharedAdjustment {
         let rows = |ch: Channel, map: usize| {
             self.grids[ch.grid_index(map)].to_rows(ch.load_rows(), ch.rpm_cols())
         };
+        let detailed = self.has_cells();
         let raw = RawShared {
             format: FORMAT.into(),
-            v: SHARED_VERSION,
-            layout: EditRecord::VERSION,
+            v: if detailed {
+                SHARED_CELLS_VERSION
+            } else {
+                SHARED_VERSION
+            },
+            layout: if detailed {
+                EditRecord::CELLS_VERSION
+            } else {
+                EditRecord::VERSION
+            },
+            fuel1c: self.cells[0].as_ref().map(CellGrid::to_rows),
+            fuel2c: self.cells[1].as_ref().map(CellGrid::to_rows),
+            ign1c: self.cells[2].as_ref().map(CellGrid::to_rows),
+            ign2c: self.cells[3].as_ref().map(CellGrid::to_rows),
             software: self.software.clone(),
             maps_fp: self.maps_fp,
             name: self.name.clone(),
@@ -125,8 +154,28 @@ impl SharedAdjustment {
             ign2: rows(Channel::Ignition, 1),
             oil: rows(Channel::Oil, 0),
         };
-        // The fields are plain strings and numbers: this cannot fail.
-        serde_json::to_string_pretty(&raw).unwrap_or_default()
+        // The fields are plain strings and numbers: this cannot fail. A
+        // file with Detailed grids holds a couple of thousand values, so it
+        // is written without the line breaks.
+        if detailed {
+            serde_json::to_string(&raw).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(&raw).unwrap_or_default()
+        }
+    }
+
+    /// True if any map has a Detailed grid.
+    pub fn has_cells(&self) -> bool {
+        self.cells.iter().any(Option::is_some)
+    }
+
+    /// True if map `map` of `ch` would be changed by this adjustment.
+    fn changes(&self, ch: Channel, map: usize) -> bool {
+        let slot = ch.grid_index(map);
+        match &self.cells[slot] {
+            Some(c) => c.any_nonzero(),
+            None => self.grids[slot].any_nonzero(),
+        }
     }
 
     /// Read a shared file. Anything that is not exactly a shared adjustment
@@ -140,7 +189,9 @@ impl SharedAdjustment {
         if raw.format != FORMAT {
             return Err(refuse("This is not a shared adjustment file"));
         }
-        if raw.v != SHARED_VERSION || raw.layout != EditRecord::VERSION {
+        let known = (raw.v == SHARED_VERSION && raw.layout == EditRecord::VERSION)
+            || (raw.v == SHARED_CELLS_VERSION && raw.layout == EditRecord::CELLS_VERSION);
+        if !known {
             return Err(refuse(
                 "This shared adjustment was made by a different version of the editor and \
                  cannot be read by this one",
@@ -168,7 +219,28 @@ impl SharedAdjustment {
                     ))
                 })?;
         }
+        let mut cells: [Option<CellGrid>; GRID_COUNT] = Default::default();
+        if raw.v == SHARED_CELLS_VERSION {
+            let sources = [&raw.fuel1c, &raw.fuel2c, &raw.ign1c, &raw.ign2c];
+            for ((ch, map), src) in GRID_SLOTS.into_iter().zip(sources) {
+                let (Some(rows), Some((loads, rpms))) = (src, cell_dims(ch)) else {
+                    continue;
+                };
+                if rows.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(refuse(
+                        "This shared adjustment holds a value that is not a number",
+                    ));
+                }
+                cells[ch.grid_index(map)] =
+                    Some(CellGrid::from_rows(rows, loads, rpms).map_err(|e| {
+                        refuse(format!(
+                            "This shared adjustment is not laid out correctly: {e}"
+                        ))
+                    })?);
+            }
+        }
         Ok(SharedAdjustment {
+            cells,
             software,
             maps_fp: raw.maps_fp,
             name: clean_label(&raw.name, MAX_LABEL_CHARS),
@@ -184,17 +256,34 @@ impl SharedAdjustment {
     pub fn ranges(&self) -> Vec<(Channel, usize, f32, f32)> {
         let mut out = Vec::new();
         for (ch, map) in GRID_SLOTS {
-            let grid = &self.grids[ch.grid_index(map)];
-            if !grid.any_nonzero() {
+            if !self.changes(ch, map) {
                 continue;
             }
-            let vals = grid.adj.iter().flatten();
-            let lo = vals.clone().fold(f32::INFINITY, |a, &b| a.min(b));
-            let hi = vals.fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let slot = ch.grid_index(map);
+            let vals: Vec<f32> = match &self.cells[slot] {
+                Some(c) => c.v.clone(),
+                None => self.grids[slot].adj.iter().flatten().copied().collect(),
+            };
+            let lo = vals.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+            let hi = vals.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
             out.push((ch, map, lo, hi));
         }
         out
     }
+}
+
+/// Hold every value of a Detailed grid to the limits of its own cell. Returns
+/// how many values were past them.
+fn hold_cells(ch: Channel, rpm: &[f32], grid: &mut CellGrid) -> usize {
+    let mut reduced = 0;
+    for (i, v) in grid.v.iter_mut().enumerate() {
+        let held = clamp_adjustment(ch, *v).min(max_adjustment_at(ch, rpm[i % grid.rpms]));
+        if held != *v {
+            reduced += 1;
+        }
+        *v = held;
+    }
+    reduced
 }
 
 /// What loading a shared adjustment did.
@@ -233,7 +322,25 @@ impl EditSession {
                 }
             }
         }
-        if !grids.iter().any(Overlay::any_nonzero) {
+        // Detailed values are held to the limit of each cell's own engine
+        // speed, as they are when the tune is built.
+        let mut cells = self.cells.clone();
+        for (ch, map) in GRID_SLOTS {
+            let Some(grid) = &mut cells[ch.grid_index(map)] else {
+                continue;
+            };
+            let rpm = cell_rpm_values(&self.base, self.software, ch)
+                .ok_or_else(|| refuse("The maps in the starting tune cannot be read"))?;
+            hold_cells(ch, &rpm, grid);
+        }
+        let any = GRID_SLOTS.into_iter().any(|(ch, map)| {
+            let slot = ch.grid_index(map);
+            match &cells[slot] {
+                Some(c) => c.any_nonzero(),
+                None => grids[slot].any_nonzero(),
+            }
+        });
+        if !any {
             return Err(refuse("There are no values to share"));
         }
         let maps_fp = editor_maps_fingerprint(&self.base, self.software)
@@ -246,6 +353,7 @@ impl EditSession {
             notes: clean_label(notes, MAX_NOTES_CHARS),
             app: clean_label(app, MAX_LABEL_CHARS),
             grids,
+            cells,
         })
     }
 
@@ -296,7 +404,20 @@ impl EditSession {
                 }
             }
         }
+        let mut cells = adj.cells.clone();
+        for (ch, map) in GRID_SLOTS {
+            let Some(grid) = &mut cells[ch.grid_index(map)] else {
+                continue;
+            };
+            let rpm = cell_rpm_values(&self.base, self.software, ch)
+                .ok_or_else(|| refuse("The maps in this tune cannot be read"))?;
+            if rpm.len() != grid.rpms || grid.v.len() != grid.loads * grid.rpms {
+                return Err(refuse("This shared adjustment is not laid out correctly"));
+            }
+            reduced += hold_cells(ch, &rpm, grid);
+        }
         self.grids = grids;
+        self.cells = cells;
         Ok(LoadReport {
             reduced,
             same_software: adj.software == extract_bin_cal_id(&self.base),
@@ -329,7 +450,71 @@ mod tests {
             readjusting: false,
             stock_maps: stock,
             grids: [Overlay::default(); GRID_COUNT],
+            cells: Default::default(),
         }
+    }
+
+    #[test]
+    fn detailed_grids_are_shared_too() {
+        // With no Detailed grid the file is the version older editors read.
+        let simple = with_values(session("KM557EU2125103", 120, true));
+        let text = simple.share("a", "", "", "t").unwrap().to_json();
+        assert!(text.contains("\"v\": 1") && !text.contains("fuel1c"));
+
+        // With one it is version 2, and loads back cell for cell.
+        let mut author = with_values(session("KM557EU2125103", 120, true));
+        author.make_detailed(Channel::Fuel, 0).unwrap();
+        author.make_detailed(Channel::Ignition, 1).unwrap();
+        author.cells[Channel::Fuel.grid_index(0)]
+            .as_mut()
+            .unwrap()
+            .set(3, 4, 7.0);
+        let adj = author.share("Detailed", "", "", "t").unwrap();
+        let text = adj.to_json();
+        assert!(text.contains("\"v\":2") && text.contains("\"layout\":6"));
+        assert!(text.contains("fuel1c") && text.contains("ign2c") && !text.contains("fuel2c"));
+        assert!(text.len() < MAX_SHARED_BYTES);
+        let read = SharedAdjustment::from_json(&text).unwrap();
+        assert_eq!(read, adj);
+
+        let mut rider = session("KM557EU2125104", 120, true);
+        let rep = rider.load_shared(&read).unwrap();
+        assert_eq!(rep.reduced, 0);
+        assert_eq!(rider.cells, author.cells);
+        assert_eq!(
+            rider.build().unwrap().image[0x6950..0xBBF0],
+            author.build().unwrap().image[0x6950..0xBBF0]
+        );
+        // A preview range comes from the cells, not the unused coarse grid.
+        let fuel = read
+            .ranges()
+            .into_iter()
+            .find(|r| r.0 == Channel::Fuel)
+            .unwrap();
+        assert_eq!(fuel.3, 7.0);
+
+        // A value past a cell's limit is pulled back and counted: 8 degrees
+        // of advance is allowed low down but not at the top of the range.
+        let mut edited = read.clone();
+        let ign = edited.cells[Channel::Ignition.grid_index(1)]
+            .as_mut()
+            .unwrap();
+        let last = ign.rpms - 1;
+        ign.set(0, last, 8.0);
+        ign.set(1, 0, 99.0);
+        let mut rider = session("KM557EU2125103", 120, true);
+        assert_eq!(rider.load_shared(&edited).unwrap().reduced, 2);
+        let got = rider.cells[Channel::Ignition.grid_index(1)]
+            .as_ref()
+            .unwrap();
+        assert_eq!((got.get(0, last), got.get(1, 0)), (3.0, 8.0));
+
+        // A Detailed grid of the wrong size, or holding a non-number, is refused.
+        let bad = text.replacen("\"fuel1c\":[[", "\"fuel1c\":[[0.0,", 1);
+        assert!(SharedAdjustment::from_json(&bad).is_err());
+        // A version 1 file is not allowed to carry one.
+        let old = text.replace("\"v\":2", "\"v\":1");
+        assert!(SharedAdjustment::from_json(&old).is_err());
     }
 
     fn with_values(mut s: EditSession) -> EditSession {

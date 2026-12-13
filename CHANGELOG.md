@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0
+
+Cell-by-cell editing of the fuel and ignition maps. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Simple and Detailed views.** Fuel and Ignition now have two views of each map. *Simple* is the coarse grid as before. *Detailed* shows every cell of the map on its own engine speeds and loads: 18 speeds by 20 throttle angles for each fuel map, 30 speeds by 20 loads for each ignition map. Oil is unchanged: its grid was already the map.
+- **Detailed starts from Simple.** Taking a map to Detailed gives each cell exactly what the Simple grid gave it, so the tune does not change until you edit a cell. Cells brought over can hold in-between values such as +2.4; a cell you edit is a whole number. Going back to Simple discards the cell edits and brings back the Simple grid, and asks first if there is anything to lose.
+- **Blocks of cells.** Click a cell, or drag across a block (Shift-click stretches it), then add or subtract, set a value, *Smooth* (each cell moves halfway towards the cells beside it) or *Blend* (fill evenly between the four corners). The + and - keys change the selection by one step and the arrow keys move it.
+- **See the map, not only the change.** The cells can show the adjustment, what the map will hold once it is applied, or what the starting tune holds (lambda for fuel, degrees for ignition). Colour always follows the adjustment.
+- **Same limits, per cell.** Fuel -10 to +25 %. Ignition -20 degrees of retard at any speed; advance up to 8 degrees at 5000 RPM and below and 3 degrees from 7000 RPM up, taken at each cell's own engine speed.
+- **Cells that stand apart are pointed out.** A cell more than 5 % of fuel or 4 degrees of ignition from the cell beside it is outlined in orange, and the editor asks before saving a tune that has any. It does not refuse: the limits are what stop a dangerous value, this is to catch a slip.
+- **Records and shared files.** A tune with a Detailed map gets a version 6 `.adj` record and, if shared, a version 2 `.m3cadj`; both hold the cell values. A tune edited in the Simple view alone is written exactly as before, so 0.6 can still read it. 0.6 refuses the new versions and says so. Older records and shared files open as before.
+
 ## 0.6.0
 
 Shared adjustments: the tune editor's values can be passed from one rider to another. Nothing in the read, write or Identify path changed.

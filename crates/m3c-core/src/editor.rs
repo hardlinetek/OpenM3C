@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, coarse_grid_from_even_rows, has_stock_maps, image_fingerprint,
-    oil_grid_from_older, ApplyStats, Channel, EcuSoftware, EditRecord, OilLayout, Overlay,
-    GRID_COUNT, GRID_SLOTS,
+    apply_cells, apply_overlay, cells_from_overlay, check_editable, coarse_grid_from_even_rows,
+    has_stock_maps, image_fingerprint, oil_grid_from_older, ApplyStats, CellGrid, Channel,
+    EcuSoftware, EditRecord, OilLayout, Overlay, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -62,6 +62,10 @@ pub struct EditSession {
     pub stock_maps: bool,
     /// One grid per map, indexed by [`crate::maps::Channel::grid_index`].
     pub grids: [Overlay; GRID_COUNT],
+    /// The Detailed grid of each map that is being edited cell by cell,
+    /// indexed like `grids`. Such a map is made from this grid alone; its
+    /// coarse grid is kept only so the map can be put back to the Simple view.
+    pub cells: [Option<CellGrid>; GRID_COUNT],
 }
 
 /// The result of [`open_for_editing`].
@@ -154,6 +158,7 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
             readjusting: true,
             stock_maps,
             grids,
+            cells: rec.cells,
         })));
     }
 
@@ -177,6 +182,7 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
         readjusting: false,
         stock_maps,
         grids: [Overlay::default(); GRID_COUNT],
+        cells: Default::default(),
     })))
 }
 
@@ -192,6 +198,7 @@ pub struct BuiltTune {
     pub crc_fixed: usize,
     base_fp: u32,
     grids: [Overlay; GRID_COUNT],
+    cells: [Option<CellGrid>; GRID_COUNT],
 }
 
 impl EditSession {
@@ -202,11 +209,14 @@ impl EditSession {
         let mut changed = 0;
         for (ch, map) in GRID_SLOTS {
             let slot = ch.grid_index(map);
-            let grid = &self.grids[slot];
-            if !grid.any_nonzero() {
-                continue;
-            }
-            let st = apply_overlay(&mut image, ch, map, grid)?;
+            let st = match &self.cells[slot] {
+                Some(cells) if cells.any_nonzero() => apply_cells(&mut image, ch, map, cells)?,
+                Some(_) => continue,
+                None if self.grids[slot].any_nonzero() => {
+                    apply_overlay(&mut image, ch, map, &self.grids[slot])?
+                }
+                None => continue,
+            };
             changed += st.changed;
             stats[slot] = Some(st);
         }
@@ -220,7 +230,47 @@ impl EditSession {
             crc_fixed: rep.fixed_count,
             base_fp: image_fingerprint(&self.base),
             grids: self.grids,
+            cells: self.cells.clone(),
         })
+    }
+
+    /// True if map `map` of `ch` has any value entered, in either view.
+    pub fn map_has_values(&self, ch: Channel, map: usize) -> bool {
+        let slot = ch.grid_index(map);
+        match &self.cells[slot] {
+            Some(c) => c.any_nonzero(),
+            None => self.grids[slot].any_nonzero(),
+        }
+    }
+
+    /// True if map `map` of `ch` is being edited cell by cell.
+    pub fn is_detailed(&self, ch: Channel, map: usize) -> bool {
+        self.cells[ch.grid_index(map)].is_some()
+    }
+
+    /// Take a Fuel or Ignition map to the Detailed view: its cells start with
+    /// exactly what the Simple grid gives them, so the tune does not change
+    /// until a cell is edited. Does nothing if the map is already there.
+    pub fn make_detailed(&mut self, ch: Channel, map: usize) -> Result<()> {
+        let slot = ch.grid_index(map);
+        if self.cells[slot].is_some() {
+            return Ok(());
+        }
+        let cells = cells_from_overlay(&self.base, self.software, ch, &self.grids[slot])
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{} has no Detailed view",
+                    crate::maps::channel_info(ch).name
+                ))
+            })?;
+        self.cells[slot] = Some(cells);
+        Ok(())
+    }
+
+    /// Put a map back to the Simple view, discarding its cell-by-cell values.
+    /// The Simple grid it had before comes back.
+    pub fn reset_to_simple(&mut self, ch: Channel, map: usize) {
+        self.cells[ch.grid_index(map)] = None;
     }
 
     /// A name for the edited tune: `EDIT_<starting tune>.bin`, or the first
@@ -265,6 +315,7 @@ impl EditSession {
             base_fp: built.base_fp,
             result_fp: image_fingerprint(&built.image),
             grids: built.grids,
+            cells: built.cells.clone(),
             oil_layout: OilLayout::MapCells,
             coarse_rows_even: false,
         };
@@ -320,6 +371,65 @@ mod tests {
 
     fn fuel_pct(img: &[u8]) -> f64 {
         (1.0 / (img[0x8410] as f64 * 0.003_906_25 + 0.5) - 1.0) * 100.0
+    }
+
+    #[test]
+    fn a_map_is_edited_cell_by_cell() {
+        let dir = temp_dir("cells");
+        let (stock_path, _) = stock_tune(&dir, "ORIG_BIKE.bin");
+        let mut s = ready(open_for_editing(&stock_path, None).unwrap());
+        let slot = Channel::Fuel.grid_index(0);
+        s.grids[slot].adj[2][3] = 6.0;
+        s.grids[Channel::Ignition.grid_index(1)].adj[1][1] = -3.0;
+        let simple = s.build().unwrap().image;
+
+        // Going to the Detailed view changes nothing in the tune.
+        assert!(!s.is_detailed(Channel::Fuel, 0));
+        s.make_detailed(Channel::Fuel, 0).unwrap();
+        assert!(s.is_detailed(Channel::Fuel, 0) && !s.is_detailed(Channel::Fuel, 1));
+        assert_eq!(s.build().unwrap().image, simple);
+        assert!(s.map_has_values(Channel::Fuel, 0) && !s.map_has_values(Channel::Fuel, 1));
+        // What the map holds can be read back cell by cell: lambda for fuel
+        // (128 stored is 1.0), crank degrees for ignition (100 stored is 16.875).
+        let lam = crate::maps::cell_map_values(&s.base, s.software, Channel::Fuel, 1).unwrap();
+        assert!(lam.v.iter().all(|&v| v == 1.0));
+        let deg = crate::maps::cell_map_values(&s.base, s.software, Channel::Ignition, 0).unwrap();
+        assert!(deg.v.iter().all(|&v| v == 16.875));
+        // Oil has no Detailed view: its grid is already the map.
+        assert!(s.make_detailed(Channel::Oil, 0).is_err());
+
+        // One cell is changed, and only that cell of that map moves.
+        s.cells[slot].as_mut().unwrap().set(0, 0, 10.0);
+        let built = s.build().unwrap();
+        let differing: Vec<usize> = (0..simple.len())
+            .filter(|&i| simple[i] != built.image[i])
+            .collect();
+        assert!(differing.contains(&0x8410));
+        assert!(differing
+            .iter()
+            .all(|&i| i == 0x8410 || (0x6800..0x6810).contains(&i)));
+
+        // Saved and opened again, the cells come back as they were.
+        let out = dir.join(s.suggested_file_name());
+        s.save(&built, &out).unwrap();
+        let text = std::fs::read_to_string(record_path(&out)).unwrap();
+        assert!(text.contains("\"v\":6") && text.contains("fuel1c") && !text.contains("ign2c"));
+        let mut again = ready(open_for_editing(&out, None).unwrap());
+        assert_eq!(again.cells, s.cells);
+        assert_eq!(again.grids, s.grids);
+        assert_eq!(again.build().unwrap().image, built.image);
+
+        // Back to the Simple view: the cell edit is gone, the grid is back.
+        again.reset_to_simple(Channel::Fuel, 0);
+        assert_eq!(again.build().unwrap().image, simple);
+
+        // An all-zero Detailed grid changes nothing, whatever the Simple grid held.
+        let mut z = ready(open_for_editing(&stock_path, None).unwrap());
+        z.grids[slot].adj[2][3] = 6.0;
+        z.make_detailed(Channel::Fuel, 0).unwrap();
+        z.cells[slot].as_mut().unwrap().v.fill(0.0);
+        assert!(z.build().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

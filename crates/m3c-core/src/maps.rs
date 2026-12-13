@@ -246,7 +246,11 @@ impl Overlay {
     }
 
     /// A grid from the rows of an edit record, which must be `rows` by `cols`.
-    pub(crate) fn from_rows(v: &RawGrid, rows: usize, cols: usize) -> std::result::Result<Self, String> {
+    pub(crate) fn from_rows(
+        v: &RawGrid,
+        rows: usize,
+        cols: usize,
+    ) -> std::result::Result<Self, String> {
         if v.len() != rows || v.iter().any(|r| r.len() != cols) {
             return Err(format!("a grid is not {rows} rows of {cols}"));
         }
@@ -303,6 +307,8 @@ pub enum EcuSoftware {
 
 /// Degrees per raw step of the main ignition maps (`deg = raw * 0.46875 - 30`).
 const IGN_DEG_PER_RAW: f32 = 0.46875;
+/// The ignition angle a stored 0 stands for, in degrees of crank angle.
+const IGN_DEG_AT_ZERO: f32 = -30.0;
 /// Lambda Setpoint maps: `lambda = raw * 0.00390625 + 0.5`.
 const LAMBDA_PER_RAW: f32 = 0.003_906_25;
 const LAMBDA_AT_ZERO: f32 = 0.5;
@@ -921,6 +927,313 @@ pub fn oil_grid_from_older(
     Some(out)
 }
 
+/// Adjustments for every cell of one Fuel or Ignition map: the editor's
+/// Detailed view. Values are in the channel's unit, indexed `[load][rpm]` on
+/// the map's own load and RPM points (low to high), so each value goes to one
+/// cell of the map and nowhere else. A map either has one of these or uses
+/// its coarse [`Overlay`]; a cell grid made from a coarse grid by
+/// [`cells_from_overlay`] changes the map exactly as that coarse grid does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellGrid {
+    pub loads: usize,
+    pub rpms: usize,
+    /// `loads * rpms` values, row by row.
+    pub v: Vec<f32>,
+}
+
+impl CellGrid {
+    pub fn zero(loads: usize, rpms: usize) -> Self {
+        CellGrid {
+            loads,
+            rpms,
+            v: vec![0.0; loads * rpms],
+        }
+    }
+
+    pub fn get(&self, load: usize, rpm: usize) -> f32 {
+        self.v[load * self.rpms + rpm]
+    }
+
+    pub fn set(&mut self, load: usize, rpm: usize, value: f32) {
+        self.v[load * self.rpms + rpm] = value;
+    }
+
+    pub fn any_nonzero(&self) -> bool {
+        self.v.iter().any(|&v| v != 0.0)
+    }
+
+    pub(crate) fn to_rows(&self) -> RawGrid {
+        self.v.chunks(self.rpms).map(<[f32]>::to_vec).collect()
+    }
+
+    /// A cell grid from the rows of a file, which must be `loads` by `rpms`.
+    pub(crate) fn from_rows(
+        v: &RawGrid,
+        loads: usize,
+        rpms: usize,
+    ) -> std::result::Result<Self, String> {
+        if v.len() != loads || v.iter().any(|r| r.len() != rpms) {
+            return Err(format!("a detailed grid is not {loads} rows of {rpms}"));
+        }
+        Ok(CellGrid {
+            loads,
+            rpms,
+            v: v.iter().flatten().copied().collect(),
+        })
+    }
+}
+
+/// The size of the Detailed grid of `ch`, as (load rows, RPM columns): the
+/// size of its maps. `None` for Oil, whose ordinary grid is already the map.
+pub fn cell_dims(ch: Channel) -> Option<(usize, usize)> {
+    if ch.rows_on_map() {
+        return None;
+    }
+    let t = channel_info(ch).tables.first()?;
+    Some(if t.rpm_is_rows {
+        (t.cols, t.rows)
+    } else {
+        (t.rows, t.cols)
+    })
+}
+
+/// The engine speed of each column of the Detailed grid of `ch`: the RPM
+/// points of its maps. `None` if the axis cannot be read.
+pub fn cell_rpm_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec<f32>> {
+    let (_, rpms) = cell_dims(ch)?;
+    let t = channel_def(sw, ch).tables.first()?;
+    let axis = read_axis(image, &t.rpm_axis, t.rpm_scale)?;
+    (axis.len() == rpms).then_some(axis)
+}
+
+/// The load, in display units, of each row of the Detailed grid of `ch`: the
+/// load points of its maps. `None` if the axis cannot be read.
+pub fn cell_load_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec<f32>> {
+    let (loads, _) = cell_dims(ch)?;
+    let def = channel_def(sw, ch);
+    let axis = read_axis(image, &def.tables.first()?.load_axis, def.load_scale)?;
+    (axis.len() == loads).then_some(axis)
+}
+
+/// The Detailed grid that does to a map exactly what the coarse grid `ov`
+/// does: each cell gets the value the coarse grid gives it, already held to
+/// the limits. The values are not rounded, so that nothing changes when a map
+/// is taken from the Simple view to the Detailed one. `None` for Oil, or if
+/// an axis cannot be read.
+pub fn cells_from_overlay(
+    image: &[u8],
+    sw: EcuSoftware,
+    ch: Channel,
+    ov: &Overlay,
+) -> Option<CellGrid> {
+    let (loads, rpms) = cell_dims(ch)?;
+    let def = channel_def(sw, ch);
+    let t = def.tables.first()?;
+    let rpm_axis = read_axis(image, &t.rpm_axis, t.rpm_scale)?;
+    let load_axis = read_axis(image, &t.load_axis, 1.0)?;
+    if rpm_axis.len() != rpms || load_axis.len() != loads {
+        return None;
+    }
+    let grid_rows = ch.load_rows();
+    let row_loads = coarse_row_loads(&load_axis, grid_rows);
+    let mut out = CellGrid::zero(loads, rpms);
+    for (l, &load) in load_axis.iter().enumerate() {
+        let load_n = load_position(&row_loads, load);
+        for (r, &rpm) in rpm_axis.iter().enumerate() {
+            let v = sample_overlay(ov, grid_rows, rpm_to_grid(rpm), load_n)
+                .clamp(def.min_adj, max_adjustment_at(ch, rpm));
+            out.set(l, r, v);
+        }
+    }
+    Some(out)
+}
+
+/// What map `map` of `ch` holds in `image`, cell by cell and laid out as the
+/// Detailed grid is, in the unit the map is read in: lambda for Fuel, degrees
+/// of crank angle for Ignition (the map's steps of 0.46875 less 30, as in the
+/// verified map definition files). `None` for Oil or if the map is not there.
+pub fn cell_map_values(image: &[u8], sw: EcuSoftware, ch: Channel, map: usize) -> Option<CellGrid> {
+    let (loads, rpms) = cell_dims(ch)?;
+    let def = channel_def(sw, ch);
+    let t = def.tables.get(map)?;
+    if image.len() < t.data_offset + t.rows * t.cols * t.elem_bytes {
+        return None;
+    }
+    let mut out = CellGrid::zero(loads, rpms);
+    for r in 0..t.rows {
+        for c in 0..t.cols {
+            let (rpm_idx, load_idx) = if t.rpm_is_rows { (r, c) } else { (c, r) };
+            let raw = read_raw(
+                image,
+                t.data_offset + (r * t.cols + c) * t.elem_bytes,
+                t.elem_bytes,
+            );
+            let value = match def.mode {
+                AdjustMode::Degrees => raw as f32 * def.unit_per_raw + IGN_DEG_AT_ZERO,
+                AdjustMode::FuelViaLambda => raw as f32 * def.unit_per_raw + def.raw_offset,
+                AdjustMode::Percent => raw as f32,
+            };
+            out.set(load_idx, rpm_idx, value);
+        }
+    }
+    Some(out)
+}
+
+/// Round a Detailed value to the editor's whole numbers and keep it inside
+/// the limits of a cell at engine speed `rpm`.
+pub fn snap_cell_value(ch: Channel, rpm: f32, value: f32) -> f32 {
+    let def = channel_info(ch);
+    let v = if value.is_finite() { value } else { 0.0 };
+    ((v / def.step_small).round() * def.step_small).clamp(def.min_adj, max_adjustment_at(ch, rpm))
+}
+
+/// A block of cells of a Detailed grid, corners included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellRect {
+    pub load0: usize,
+    pub rpm0: usize,
+    pub load1: usize,
+    pub rpm1: usize,
+}
+
+impl CellRect {
+    /// The block with these two cells at opposite corners.
+    pub fn between(a: (usize, usize), b: (usize, usize)) -> Self {
+        CellRect {
+            load0: a.0.min(b.0),
+            rpm0: a.1.min(b.1),
+            load1: a.0.max(b.0),
+            rpm1: a.1.max(b.1),
+        }
+    }
+
+    pub fn contains(&self, load: usize, rpm: usize) -> bool {
+        (self.load0..=self.load1).contains(&load) && (self.rpm0..=self.rpm1).contains(&rpm)
+    }
+}
+
+/// What can be done to a block of cells at once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CellOp {
+    /// Add this much to every cell.
+    Add(f32),
+    /// Set every cell to this.
+    Set(f32),
+    /// Move every cell halfway towards the average of the cells beside it.
+    Smooth,
+    /// Fill the block with an even blend between its four corner cells.
+    Blend,
+}
+
+/// Do `op` to the cells of `rect`. Every cell touched is rounded to the
+/// editor's whole numbers and held to the limits of its own engine speed
+/// (`rpm_axis` is [`cell_rpm_values`]). A block that does not fit the grid is
+/// left alone.
+pub fn edit_cells(grid: &mut CellGrid, ch: Channel, rpm_axis: &[f32], rect: CellRect, op: CellOp) {
+    if rect.load1 >= grid.loads
+        || rect.rpm1 >= grid.rpms
+        || rect.load0 > rect.load1
+        || rect.rpm0 > rect.rpm1
+        || rpm_axis.len() != grid.rpms
+    {
+        return;
+    }
+    let before = grid.clone();
+    let (dl, dr) = (rect.load1 - rect.load0, rect.rpm1 - rect.rpm0);
+    for l in rect.load0..=rect.load1 {
+        for (r, &rpm) in rpm_axis
+            .iter()
+            .enumerate()
+            .take(rect.rpm1 + 1)
+            .skip(rect.rpm0)
+        {
+            let old = before.get(l, r);
+            let new = match op {
+                CellOp::Add(d) => old + d,
+                CellOp::Set(v) => v,
+                CellOp::Smooth => {
+                    let mut sum = 0.0;
+                    let mut n = 0.0;
+                    if l > 0 {
+                        sum += before.get(l - 1, r);
+                        n += 1.0;
+                    }
+                    if l + 1 < grid.loads {
+                        sum += before.get(l + 1, r);
+                        n += 1.0;
+                    }
+                    if r > 0 {
+                        sum += before.get(l, r - 1);
+                        n += 1.0;
+                    }
+                    if r + 1 < grid.rpms {
+                        sum += before.get(l, r + 1);
+                        n += 1.0;
+                    }
+                    if n == 0.0 {
+                        old
+                    } else {
+                        (old + sum / n) / 2.0
+                    }
+                }
+                CellOp::Blend => {
+                    let tl = if dl == 0 {
+                        0.0
+                    } else {
+                        (l - rect.load0) as f32 / dl as f32
+                    };
+                    let tr = if dr == 0 {
+                        0.0
+                    } else {
+                        (r - rect.rpm0) as f32 / dr as f32
+                    };
+                    let top = before.get(rect.load0, rect.rpm0)
+                        + (before.get(rect.load0, rect.rpm1) - before.get(rect.load0, rect.rpm0))
+                            * tr;
+                    let bot = before.get(rect.load1, rect.rpm0)
+                        + (before.get(rect.load1, rect.rpm1) - before.get(rect.load1, rect.rpm0))
+                            * tr;
+                    top + (bot - top) * tl
+                }
+            };
+            grid.set(l, r, snap_cell_value(ch, rpm, new));
+        }
+    }
+}
+
+/// How far a cell of a Detailed grid may be from the cell beside it before
+/// the editor points it out: 5 % of fuel, 4 degrees of ignition. A single
+/// cell far from its neighbours is usually a slip, and the engine passes
+/// through it in an instant with nothing either side to blend it.
+pub fn spike_threshold(ch: Channel) -> f32 {
+    match ch {
+        Channel::Ignition => 4.0,
+        Channel::Fuel | Channel::Oil => 5.0,
+    }
+}
+
+/// The cells of a Detailed grid that differ from a cell beside them (in the
+/// same row or the same column) by more than [`spike_threshold`]: one flag
+/// per cell, in the grid's order.
+pub fn spike_cells(ch: Channel, grid: &CellGrid) -> Vec<bool> {
+    let limit = spike_threshold(ch);
+    let mut out = vec![false; grid.v.len()];
+    for l in 0..grid.loads {
+        for r in 0..grid.rpms {
+            let here = grid.get(l, r);
+            if r + 1 < grid.rpms && (here - grid.get(l, r + 1)).abs() > limit {
+                out[l * grid.rpms + r] = true;
+                out[l * grid.rpms + r + 1] = true;
+            }
+            if l + 1 < grid.loads && (here - grid.get(l + 1, r)).abs() > limit {
+                out[l * grid.rpms + r] = true;
+                out[(l + 1) * grid.rpms + r] = true;
+            }
+        }
+    }
+    out
+}
+
 /// What an apply actually did, in the channel's unit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApplyStats {
@@ -940,6 +1253,7 @@ fn apply_table(
     def: &ChannelDef,
     t: &TableDef,
     ov: &Overlay,
+    cells: Option<&CellGrid>,
     stats: &mut ApplyStats,
 ) {
     // Where each of the table's RPM and load breakpoints falls on the grid.
@@ -966,11 +1280,17 @@ fn apply_table(
     let cell_for_cell =
         def.channel.rows_on_map() && load_count == grid_rows && rpm_count == def.channel.rpm_cols();
     let raw_max: i64 = if t.elem_bytes == 1 { 255 } else { 65535 };
+    // A Detailed grid must be the size of the map.
+    if cells.is_some_and(|g| g.loads != load_count || g.rpms != rpm_count) {
+        return;
+    }
 
     for r in 0..t.rows {
         for c in 0..t.cols {
             let (rpm_idx, load_idx) = if t.rpm_is_rows { (r, c) } else { (c, r) };
-            let value = if cell_for_cell {
+            let value = if let Some(g) = cells {
+                g.get(load_idx, rpm_idx)
+            } else if cell_for_cell {
                 ov.adj[load_idx][rpm_idx]
             } else {
                 sample_overlay(
@@ -1046,6 +1366,35 @@ pub fn apply_overlay(
     map: usize,
     ov: &Overlay,
 ) -> Result<ApplyStats> {
+    apply_grid(image, ch, map, ov, None)
+}
+
+/// As [`apply_overlay`], from a Detailed grid: each value goes to its own
+/// cell of the map, held to the limits of that cell. Refuses a grid that is
+/// not the size of the map.
+pub fn apply_cells(
+    image: &mut [u8],
+    ch: Channel,
+    map: usize,
+    cells: &CellGrid,
+) -> Result<ApplyStats> {
+    if cell_dims(ch) != Some((cells.loads, cells.rpms)) || cells.v.len() != cells.loads * cells.rpms
+    {
+        return Err(M3cError::NotEditable(format!(
+            "The detailed {} grid is not the size of the map",
+            channel_info(ch).name
+        )));
+    }
+    apply_grid(image, ch, map, &Overlay::default(), Some(cells))
+}
+
+fn apply_grid(
+    image: &mut [u8],
+    ch: Channel,
+    map: usize,
+    ov: &Overlay,
+    cells: Option<&CellGrid>,
+) -> Result<ApplyStats> {
     let software = check_editable(image)?;
     let def = channel_def(software, ch);
     let Some(table) = def.tables.get(map) else {
@@ -1062,7 +1411,7 @@ pub fn apply_overlay(
         min_applied: 0.0,
         max_applied: 0.0,
     };
-    apply_table(image, def, table, ov, &mut stats);
+    apply_table(image, def, table, ov, cells, &mut stats);
     Ok(stats)
 }
 
@@ -1089,6 +1438,11 @@ pub fn image_fingerprint(data: &[u8]) -> u32 {
 /// either can be adjusted on the other.
 ///
 /// Record versions:
+/// * 6 - as 5, with a Detailed grid (`fuel1c`, `fuel2c`, `ign1c`, `ign2c`:
+///   one value per cell of the map, load rows by RPM columns) for each map
+///   that was edited cell by cell. Written only when there is one, so a tune
+///   edited in the Simple view alone still gets a version 5 record that
+///   older editors read.
 /// * 5 - one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`). The oil
 ///   grid is the oil map itself, six load rows by eight RPM columns. The rows
 ///   of the fuel and ignition grids sit on five of the map's own load points.
@@ -1116,6 +1470,9 @@ pub struct EditRecord {
     pub result_fp: u32,
     /// One grid per map, indexed by [`Channel::grid_index`].
     pub grids: [Overlay; GRID_COUNT],
+    /// The Detailed grid of each map that has one, indexed like `grids`. A
+    /// map with one is made from it and its coarse grid is not applied.
+    pub cells: [Option<CellGrid>; GRID_COUNT],
     /// How the oil grid is laid out. Anything but [`OilLayout::MapCells`]
     /// must be converted before it is used.
     pub oil_layout: OilLayout,
@@ -1149,6 +1506,15 @@ struct RawEditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ign: Option<RawGrid>,
     oil: RawGrid,
+    // Version 6: the Detailed grid of each map that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel1c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel2c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign1c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign2c: Option<RawGrid>,
 }
 
 impl From<EditRecord> for RawEditRecord {
@@ -1162,9 +1528,15 @@ impl From<EditRecord> for RawEditRecord {
             // A record still in an older layout is written as it was read.
             v: Some(if r.coarse_rows_even {
                 r.oil_layout.version()
+            } else if r.cells.iter().any(Option::is_some) {
+                EditRecord::CELLS_VERSION
             } else {
                 EditRecord::VERSION
             }),
+            fuel1c: r.cells[0].as_ref().map(CellGrid::to_rows),
+            fuel2c: r.cells[1].as_ref().map(CellGrid::to_rows),
+            ign1c: r.cells[2].as_ref().map(CellGrid::to_rows),
+            ign2c: r.cells[3].as_ref().map(CellGrid::to_rows),
             fuel1: rows(Channel::Fuel, 0),
             fuel2: rows(Channel::Fuel, 1),
             ign1: rows(Channel::Ignition, 0),
@@ -1188,7 +1560,7 @@ impl TryFrom<RawEditRecord> for EditRecord {
         let oil_layout = match version {
             1 | 2 => OilLayout::EvenRows,
             3 => OilLayout::MapRows,
-            4 | EditRecord::VERSION => OilLayout::MapCells,
+            4 | EditRecord::VERSION | EditRecord::CELLS_VERSION => OilLayout::MapCells,
             v => {
                 return Err(format!(
                     "the record is version {v}, which this version of the editor does not know"
@@ -1211,11 +1583,22 @@ impl TryFrom<RawEditRecord> for EditRecord {
             };
             [coarse(f1)?, coarse(f2)?, coarse(i1)?, coarse(i2)?, oil]
         };
+        let mut cells: [Option<CellGrid>; GRID_COUNT] = Default::default();
+        if version == EditRecord::CELLS_VERSION {
+            let sources = [&r.fuel1c, &r.fuel2c, &r.ign1c, &r.ign2c];
+            for ((ch, map), src) in GRID_SLOTS.into_iter().zip(sources) {
+                let (Some(rows), Some((loads, rpms))) = (src, cell_dims(ch)) else {
+                    continue;
+                };
+                cells[ch.grid_index(map)] = Some(CellGrid::from_rows(rows, loads, rpms)?);
+            }
+        }
         Ok(EditRecord {
             base: r.base,
             base_fp: r.base_fp,
             result_fp: r.result_fp,
             grids,
+            cells,
             oil_layout,
             coarse_rows_even: version < EditRecord::VERSION,
         })
@@ -1225,8 +1608,10 @@ impl TryFrom<RawEditRecord> for EditRecord {
 impl EditRecord {
     /// The handheld keeps tunes in this folder of its card.
     pub const CARD_TUNES_DIR: &'static str = "/tunes/";
-    /// The record version this editor writes.
+    /// The record version this editor writes for a tune with no Detailed grid.
     pub const VERSION: u32 = 5;
+    /// The record version it writes for a tune with one.
+    pub const CELLS_VERSION: u32 = 6;
 
     /// The grid for one map of a channel (`map` 0 is Map 1).
     pub fn grid(&self, ch: Channel, map: usize) -> &Overlay {
@@ -1247,6 +1632,15 @@ impl EditRecord {
                     // Whole numbers too: records written before ignition was
                     // entered in whole degrees hold values such as 0.9375.
                     *v = snap_cell(ch, col, if v.is_finite() { *v } else { 0.0 });
+                }
+            }
+            // Detailed values are held to the widest limits here, and to the
+            // limit of each cell's own engine speed when they are applied.
+            // They are not rounded: a grid brought over from the Simple view
+            // holds the in-between values that view gave each cell.
+            if let Some(g) = &mut self.cells[ch.grid_index(map)] {
+                for v in g.v.iter_mut() {
+                    *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
                 }
             }
         }
@@ -1951,6 +2345,166 @@ mod tests {
         );
     }
 
+    fn flat_maps() -> Vec<u8> {
+        let mut b = std_buf();
+        for t in channel_info(Channel::Fuel).tables {
+            fill_table(&mut b, t, 128);
+        }
+        for t in channel_info(Channel::Ignition).tables {
+            fill_table(&mut b, t, 100);
+        }
+        b
+    }
+
+    #[test]
+    fn a_detailed_grid_does_what_the_simple_grid_did() {
+        let base = flat_maps();
+        let sw = check_editable(&base).unwrap();
+        assert_eq!(cell_dims(Channel::Fuel), Some((20, 18)));
+        assert_eq!(cell_dims(Channel::Ignition), Some((20, 30)));
+        assert_eq!(cell_dims(Channel::Oil), None);
+        for ch in [Channel::Fuel, Channel::Ignition] {
+            // An uneven grid that reaches both limits.
+            let mut ov = Overlay::default();
+            for (r, row) in ov.adj.iter_mut().take(LOAD_ROWS).enumerate() {
+                for (c, v) in row.iter_mut().take(RPM_COLS).enumerate() {
+                    *v = snap_cell(ch, c, 9.0 * r as f32 - 7.0 * c as f32);
+                }
+            }
+            let cells = cells_from_overlay(&base, sw, ch, &ov).unwrap();
+            assert_eq!(Some((cells.loads, cells.rpms)), cell_dims(ch));
+            for map in 0..2 {
+                let (mut a, mut b) = (base.clone(), base.clone());
+                let sa = apply_overlay(&mut a, ch, map, &ov).unwrap();
+                let sb = apply_cells(&mut b, ch, map, &cells).unwrap();
+                assert!(sa.changed > 100);
+                assert_eq!(a, b);
+                assert_eq!(sa, sb);
+            }
+        }
+        // The grid's labels are the map's own points.
+        let rpm = cell_rpm_values(&base, sw, Channel::Ignition).unwrap();
+        assert_eq!((rpm[0], rpm[29]), (1000.0, 11000.0));
+        let tps = cell_load_values(&base, sw, Channel::Fuel).unwrap();
+        assert_eq!(tps.len(), 20);
+        assert!(cells_from_overlay(&base, sw, Channel::Oil, &Overlay::default()).is_none());
+
+        // A grid that is not the size of the map is refused, image untouched.
+        let mut img = base.clone();
+        let wrong = CellGrid::zero(20, 18);
+        assert!(apply_cells(&mut img, Channel::Ignition, 0, &wrong).is_err());
+        assert!(apply_cells(&mut img, Channel::Oil, 0, &wrong).is_err());
+        assert_eq!(img, base);
+    }
+
+    #[test]
+    fn cells_are_edited_in_blocks_inside_their_limits() {
+        let base = flat_maps();
+        let sw = check_editable(&base).unwrap();
+        let rpm = cell_rpm_values(&base, sw, Channel::Ignition).unwrap();
+        let mut g = CellGrid::zero(20, 30);
+        let all = CellRect::between((0, 0), (19, 29));
+
+        // Advance is held by each cell's own engine speed.
+        edit_cells(&mut g, Channel::Ignition, &rpm, all, CellOp::Set(8.0));
+        for (c, &r) in rpm.iter().enumerate() {
+            assert_eq!(g.get(7, c), max_adjustment_at(Channel::Ignition, r));
+        }
+        assert_eq!((g.get(0, 0), g.get(0, 29)), (8.0, 3.0));
+        // Retard stops at the limit; whole numbers only.
+        edit_cells(&mut g, Channel::Ignition, &rpm, all, CellOp::Add(-40.0));
+        assert!(g.v.iter().all(|&v| v == -20.0));
+        let one = CellRect::between((4, 4), (4, 4));
+        edit_cells(&mut g, Channel::Ignition, &rpm, one, CellOp::Set(2.4));
+        assert_eq!(g.get(4, 4), 2.0);
+        assert_eq!(g.get(4, 5), -20.0);
+
+        // Blend fills a block evenly between its corners.
+        let frpm = cell_rpm_values(&base, sw, Channel::Fuel).unwrap();
+        let mut f = CellGrid::zero(20, 18);
+        f.set(2, 6, 8.0);
+        f.set(4, 6, 8.0);
+        f.set(3, 3, 99.0);
+        let block = CellRect::between((4, 6), (2, 2));
+        assert_eq!(
+            block,
+            CellRect {
+                load0: 2,
+                rpm0: 2,
+                load1: 4,
+                rpm1: 6
+            }
+        );
+        edit_cells(&mut f, Channel::Fuel, &frpm, block, CellOp::Blend);
+        assert_eq!((f.get(3, 2), f.get(3, 4), f.get(3, 6)), (0.0, 4.0, 8.0));
+        assert_eq!(f.get(3, 3), 2.0);
+
+        // Smooth pulls a lone cell halfway to its neighbours.
+        let mut f = CellGrid::zero(20, 18);
+        f.set(5, 5, 10.0);
+        assert_eq!(
+            spike_cells(Channel::Fuel, &f)
+                .iter()
+                .filter(|&&s| s)
+                .count(),
+            5
+        );
+        let lone = CellRect::between((5, 5), (5, 5));
+        edit_cells(&mut f, Channel::Fuel, &frpm, lone, CellOp::Smooth);
+        assert_eq!(f.get(5, 5), 5.0);
+        // 5 % apart is not pointed out; more is.
+        assert!(spike_cells(Channel::Fuel, &f).iter().all(|&s| !s));
+        f.set(0, 0, -6.0);
+        let flags = spike_cells(Channel::Fuel, &f);
+        assert!(flags[0] && flags[1] && flags[18] && !flags[19]);
+        assert_eq!(spike_threshold(Channel::Ignition), 4.0);
+
+        // A block that does not fit the grid is left alone.
+        let before = f.clone();
+        let off = CellRect::between((0, 0), (20, 3));
+        edit_cells(&mut f, Channel::Fuel, &frpm, off, CellOp::Set(1.0));
+        assert_eq!(f, before);
+    }
+
+    #[test]
+    fn detailed_grids_are_kept_in_the_record() {
+        let mut cells: [Option<CellGrid>; GRID_COUNT] = Default::default();
+        let mut g = CellGrid::zero(20, 30);
+        g.set(19, 29, 2.5);
+        g.set(0, 0, 99.0);
+        cells[Channel::Ignition.grid_index(1)] = Some(g.clone());
+        let rec = EditRecord {
+            base: "/tunes/ORIG_ABC.bin".into(),
+            base_fp: 1,
+            result_fp: 2,
+            grids: [Overlay::default(); GRID_COUNT],
+            cells,
+            oil_layout: OilLayout::MapCells,
+            coarse_rows_even: false,
+        };
+        let text = serde_json::to_string(&rec).unwrap();
+        assert!(text.contains("\"v\":6") && text.contains("\"ign2c\":"));
+        assert!(!text.contains("fuel1c"));
+        let mut back: EditRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, rec);
+        // Values from the file are held to the limits, but not rounded.
+        back.clamp_to_limits();
+        let got = back.cells[Channel::Ignition.grid_index(1)]
+            .as_ref()
+            .unwrap();
+        assert_eq!((got.get(19, 29), got.get(0, 0)), (2.5, 8.0));
+
+        // A grid of the wrong size is refused; an unknown version too.
+        let bad = text.replacen("\"ign2c\":[[", "\"ign2c\":[[0.0,", 1);
+        assert!(serde_json::from_str::<EditRecord>(&bad).is_err());
+        let newer = text.replace("\"v\":6", "\"v\":7");
+        assert!(serde_json::from_str::<EditRecord>(&newer).is_err());
+        // A version 5 record does not carry Detailed grids.
+        let older = text.replace("\"v\":6", "\"v\":5");
+        let rec5: EditRecord = serde_json::from_str(&older).unwrap();
+        assert!(rec5.cells.iter().all(Option::is_none));
+    }
+
     #[test]
     fn edit_records_use_the_handhelds_format() {
         let mut ov = Overlay::default();
@@ -1963,6 +2517,7 @@ mod tests {
             result_fp: 0x9ABC_DEF0,
             grids,
             oil_layout: OilLayout::MapCells,
+            cells: Default::default(),
             coarse_rows_even: false,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
@@ -2037,7 +2592,7 @@ mod tests {
         assert_eq!(v4.oil_layout, OilLayout::MapCells);
         assert!(serde_json::to_string(&v4).unwrap().contains("\"v\":4"));
         // A record this editor does not understand is refused, not guessed at.
-        let newer = text.replace("\"v\":5", "\"v\":6");
+        let newer = text.replace("\"v\":5", "\"v\":7");
         assert!(serde_json::from_str::<EditRecord>(&newer).is_err());
         let partial = text.replace("\"ign2\":", "\"ign9\":");
         assert!(serde_json::from_str::<EditRecord>(&partial).is_err());
