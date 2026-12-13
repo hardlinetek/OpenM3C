@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.4
+
+### Tune Editor
+- In the information panel, each item is on its own line: the "This file (not editable)" heading, then engine hours, the rev limit, the fan temperatures and the cold-start oil.
+
 ## 0.7.3
 
 An information panel in the tune editor. Nothing in the read, write or Identify path changed, and the editor changes nothing new.

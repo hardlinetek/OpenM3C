@@ -1419,7 +1419,10 @@ fn file_info_lines(image: &[u8]) -> Vec<(String, bool)> {
         Some(m) => format!("Engine hours: {:.1}", m as f32 / 60.0),
         None => "Engine hours: not recorded in this file".to_string(),
     };
-    let mut lines = vec![(format!("This file (not editable).  {hours}"), false)];
+    let mut lines = vec![
+        ("This file (not editable)".to_string(), false),
+        (hours, false),
+    ];
     let rev_changed = factory.is_some_and(|f| f.rev_limit_rpm != info.rev_limit_rpm);
     lines.push((
         match factory {
@@ -2131,7 +2134,10 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.vertical(|ui| {
-                        for (i, (text, changed)) in ed.info_lines.iter().enumerate() {
+                        let line = |ui: &mut egui::Ui, i: usize| {
+                            let Some((text, changed)) = ed.info_lines.get(i) else {
+                                return;
+                            };
                             let colour = if *changed {
                                 Color32::from_rgb(225, 120, 0)
                             } else if i == 0 {
@@ -2144,6 +2150,13 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                                  does not change these. Orange: not the factory value for \
                                  this software number.",
                             );
+                        };
+                        // One to a line: the heading, engine hours, the rev
+                        // limit, the fan and the cold-start oil, set close
+                        // together so the panel stays short.
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for i in 0..ed.info_lines.len() {
+                            line(ui, i);
                         }
                     });
                 });
@@ -5016,19 +5029,20 @@ mod tests {
         img[0x3A04E..0x3A050].copy_from_slice(&3697u16.to_be_bytes());
         img[0x3A03A..0x3A03C].copy_from_slice(&(0xFFFF - 3697u16).to_be_bytes());
         let lines = file_info_lines(&img);
-        assert_eq!(lines.len(), 4);
-        assert_eq!(lines[0], ("This file (not editable).  Engine hours: 61.6".into(), false));
-        assert_eq!(lines[1], ("Rev limit: 11000 RPM".into(), false));
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], ("This file (not editable)".into(), false));
+        assert_eq!(lines[1], ("Engine hours: 61.6".into(), false));
+        assert_eq!(lines[2], ("Rev limit: 11000 RPM".into(), false));
         assert_eq!(
-            lines[2],
+            lines[3],
             ("Fan: on 93 \u{00B0}C, off 87 \u{00B0}C (factory 90 / 85)".into(), true)
         );
         assert_eq!(
-            lines[3],
+            lines[4],
             ("Cold-start oil: 255 cc/h below 10 \u{00B0}C".into(), false)
         );
         img[0x3A03A] ^= 1; // the record no longer checks out
-        assert!(file_info_lines(&img)[0].0.ends_with("not recorded in this file"));
+        assert!(file_info_lines(&img)[1].0.ends_with("not recorded in this file"));
         ed.info_lines = lines;
 
         // The limits line comes from the range's table, and the expert range
