@@ -21,8 +21,8 @@ use m3c_core::flasher::{
 };
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
-    channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode, Channel,
-    GRID_SLOTS, LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
+    channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode,
+    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1269,6 +1269,46 @@ fn map_name(ch: Channel, map: usize) -> String {
     }
 }
 
+/// What a save did to each map, one line per map, and a notice if any cell
+/// could not take its full adjustment because it reached the smallest or
+/// largest value the map can store.
+fn applied_summary(stats: &[Option<ApplyStats>; GRID_COUNT]) -> (String, Option<String>) {
+    let mut applied = String::new();
+    let mut limited: Vec<String> = Vec::new();
+    for (ch, map) in GRID_SLOTS {
+        let Some(st) = stats[ch.grid_index(map)] else {
+            continue;
+        };
+        let def = channel_info(ch);
+        applied.push_str(&format!(
+            "\n  {}: {} to {} {} ({} cells)",
+            map_name(ch, map),
+            format_adjustment(ch, st.min_applied),
+            format_adjustment(ch, st.max_applied),
+            def.unit,
+            st.changed
+        ));
+        if st.limited > 0 {
+            applied.push_str(&format!(", {} at the storage limit", st.limited));
+            limited.push(format!(
+                "{} {} in {}",
+                st.limited,
+                if st.limited == 1 { "cell" } else { "cells" },
+                map_name(ch, map)
+            ));
+        }
+    }
+    let notice = (!limited.is_empty()).then(|| {
+        format!(
+            "Storage limit reached: {} could not take the full adjustment, because the map \
+             cannot hold a larger (or smaller) number. Those cells were set to the limit, so \
+             they changed by less than was entered.",
+            limited.join(", ")
+        )
+    });
+    (applied, notice)
+}
+
 /// What to tell the user when the editor will not open a tune.
 fn editor_refusal_text(e: &M3cError) -> String {
     match e {
@@ -2365,20 +2405,7 @@ impl OpenM3cApp {
 
         // Report what was actually applied: the grid is interpolated onto the
         // maps, so the largest change in a map can be a little under the value entered.
-        let mut applied = String::new();
-        for (ch, map) in GRID_SLOTS {
-            if let Some(st) = built.stats[ch.grid_index(map)] {
-                let def = channel_info(ch);
-                applied.push_str(&format!(
-                    "\n  {}: {} to {} {} ({} cells)",
-                    map_name(ch, map),
-                    format_adjustment(ch, st.min_applied),
-                    format_adjustment(ch, st.max_applied),
-                    def.unit,
-                    st.changed
-                ));
-            }
-        }
+        let (applied, limit_notice) = applied_summary(&built.stats);
         let base_name = ed
             .session
             .base_path
@@ -2395,16 +2422,22 @@ impl OpenM3cApp {
                 applied.replace("\n  ", "; ")
             ),
         );
+        if let Some(notice) = &limit_notice {
+            self.push_log(LogLevel::Error, &format!("Tune editor: {notice}"));
+        }
         self.info_popup = Some((
             "Tune Editor".into(),
             format!(
-                "Saved the edited tune:\n{}\n\n{}. Applied:{}\n\nThese are totals against the \
+                "Saved the edited tune:\n{}\n\n{}. Applied:{}{}\n\nThese are totals against the \
                  starting tune, {}, which was not changed.\n\nIts adjustments were saved beside \
                  it as {}. Keep the two files together: that record is what lets this tune be \
                  adjusted again.\n\nTo flash it, open it with Open .bin and write it as usual.",
                 out.display(),
                 ed.session.software.name(),
                 applied,
+                limit_notice
+                    .map(|n| format!("\n\n{n}"))
+                    .unwrap_or_default(),
                 base_name,
                 record_path(&out)
                     .file_name()
@@ -3702,6 +3735,33 @@ mod tests {
         ed.channel = Channel::Oil;
         ed.map = 1;
         assert_eq!(ed.shown_map(), 0);
+    }
+
+    /// Cells that hit the largest value a map can hold are reported, per map.
+    #[test]
+    fn save_summary_reports_cells_at_the_storage_limit() {
+        let st = |changed, limited, lo, hi| {
+            Some(ApplyStats {
+                software: m3c_core::maps::EcuSoftware::Sw2021Plus,
+                changed,
+                limited,
+                min_applied: lo,
+                max_applied: hi,
+            })
+        };
+        let mut stats = [None; GRID_COUNT];
+        stats[Channel::Fuel.grid_index(0)] = st(90, 0, 1.0, 19.7);
+        let (applied, notice) = applied_summary(&stats);
+        assert_eq!(applied, "\n  Fuel Map 1: +1 to +20 % (90 cells)");
+        assert!(notice.is_none());
+
+        stats[Channel::Ignition.grid_index(1)] = st(12, 1, -9.375, -0.47);
+        stats[Channel::Oil.grid_index(0)] = st(8, 4, 25.0, 100.0);
+        let (applied, notice) = applied_summary(&stats);
+        assert!(applied.contains("Ignition Map 2: -9.38 to -0.47 deg (12 cells), 1 at the storage limit"));
+        assert!(applied.contains("Oil: +25 to +100 % (8 cells), 4 at the storage limit"));
+        let notice = notice.unwrap();
+        assert!(notice.starts_with("Storage limit reached: 1 cell in Ignition Map 2, 4 cells in Oil could not"), "{notice}");
     }
 
     #[test]

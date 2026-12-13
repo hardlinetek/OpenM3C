@@ -460,6 +460,18 @@ mod tests {
             "Map 1 only, maps changed: {}",
             maps_differing(&one, &s.base)
         );
+        let built = s.build().unwrap();
+        for (ch, map) in GRID_SLOTS {
+            if let Some(st) = built.stats[ch.grid_index(map)] {
+                println!(
+                    "{} map {}: {} cells changed, {} at the storage limit",
+                    channel_info(ch).name,
+                    map + 1,
+                    st.changed,
+                    st.limited
+                );
+            }
+        }
         for (ch, map) in GRID_SLOTS {
             let t = &crate::maps::channel_def(s.software, ch).tables[map];
             let r = t.data_offset..t.data_offset + t.rows * t.cols * t.elem_bytes;

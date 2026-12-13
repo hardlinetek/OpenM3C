@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+The tune editor says when an adjustment did not fit. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Storage limit notice.** A map cell cannot hold a number above its storage limit (65535 for the oil map, 255 for fuel and ignition) or below zero. An adjustment that would pass it was already set to the limit, but nothing said so: +100 % oil on a cell near the top of its range saved as a smaller increase with no warning. The summary after saving now counts the cells at the limit for each map and explains that they changed by less than was entered. The same notice goes in the log.
+
 ## 0.5.1
 
 The tune editor changes one map at a time. Nothing in the read, write or Identify path changed.

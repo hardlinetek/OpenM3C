@@ -1306,6 +1306,44 @@ mod tests {
         assert_eq!(img, start);
     }
 
+    /// A cell cannot hold more than its storage allows (65535 for the oil map).
+    /// It is set to that limit, and counted, so the editor can say so.
+    #[test]
+    fn cells_at_the_storage_limit_are_counted() {
+        let oil = &channel_info(Channel::Oil).tables[0];
+        let mut buf = std_buf();
+        fill_table(&mut buf, oil, 20000);
+        // The top load row holds values that cannot be doubled.
+        for c in 0..oil.cols {
+            let off = oil.data_offset + ((oil.rows - 1) * oil.cols + c) * 2;
+            buf[off] = (40000u32 >> 8) as u8;
+            buf[off + 1] = (40000u32 & 0xFF) as u8;
+        }
+        let st = apply_overlay(&mut buf, Channel::Oil, 0, &uniform(100.0)).unwrap();
+        assert_eq!(st.changed, oil.rows * oil.cols);
+        assert_eq!(st.limited, oil.cols);
+        let top = oil.data_offset + (oil.rows - 1) * oil.cols * 2;
+        assert_eq!((buf[top], buf[top + 1]), (0xFF, 0xFF));
+        assert_eq!(
+            (buf[oil.data_offset], buf[oil.data_offset + 1]),
+            (0x9C, 0x40)
+        ); // 40000
+           // What was applied is reported as it landed: +100 % where it fitted,
+           // +63.8 % (40000 -> 65535) where it did not.
+        assert!((st.max_applied - 100.0).abs() < 0.01);
+        assert!((st.min_applied - 63.8375).abs() < 0.01);
+
+        // Within range, nothing is limited.
+        let mut ok = std_buf();
+        fill_table(&mut ok, oil, 20000);
+        assert_eq!(
+            apply_overlay(&mut ok, Channel::Oil, 0, &uniform(100.0))
+                .unwrap()
+                .limited,
+            0
+        );
+    }
+
     #[test]
     fn edit_records_use_the_handhelds_format() {
         let mut ov = Overlay::default();
