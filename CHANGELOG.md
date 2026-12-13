@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.3
+
+An information panel in the tune editor. Nothing in the read, write or Identify path changed, and the editor changes nothing new.
+
+### Tune Editor
+- **Information about the file, top right, not editable:** engine hours, the rev limit, the radiator fan temperatures and the cold-start oil setting, read from the starting tune.
+- **Engine hours** are the running time the ECU had recorded when the file was read, shown in hours to one decimal. The ECU keeps it in minutes in four records written in turn, each with a check value; the editor shows the largest record that checks out, and says so if the file has none (a file put together from parts, for instance).
+- **What differs from the factory value is shown in orange**, with the factory value beside it. The factory values for each verified software number come from stock reads. This shows a change made outside the five maps the editor edits, which the stock-calibration warning does not look at.
+- Nothing about the bike beyond what was already on screen is shown, and none of this goes into a shared adjustment.
+
 ## 0.7.2
 
 Wider fuel and oil limits on the safe side, and the expert range now covers fuel and oil. Nothing in the read, write or Identify path changed.

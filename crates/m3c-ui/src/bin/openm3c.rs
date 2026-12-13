@@ -30,7 +30,7 @@ use m3c_core::share::{
     SharedAdjustment, MAX_LABEL_CHARS, MAX_NOTES_CHARS, MAX_SHARED_BYTES, SHARED_EXTENSION,
 };
 use m3c_core::maps::{
-    advance_table, apply_cells_in, cell_load_values, cell_map_values, cell_max_in,
+    advance_table, apply_cells_in, cell_load_values, factory_file_info, file_info, FileInfo, cell_map_values, cell_max_in,
     cell_rpm_values, cells_from_overlay_in, channel_info, edit_cells_in, load_row_values,
     max_adjustment_in, min_adjustment_in, rpm_col_values, snap_adjustment, snap_cell_in, spike_cells,
     spike_threshold, verified_software_list, AdjustMode, ApplyStats, CellGrid, CellOp, CellRect,
@@ -1274,6 +1274,9 @@ struct TuneEditorUi {
     selecting: bool,
     /// What the Detailed grid's cells show.
     cell_show: CellShow,
+    /// Things about the starting tune shown for information, top right: the
+    /// text of each line and whether it differs from the factory value.
+    info_lines: Vec<(String, bool)>,
     /// The value in the "Set to" box.
     set_value: f32,
 }
@@ -1306,6 +1309,7 @@ impl TuneEditorUi {
         let opened_grids = session.grids;
         let opened_cells = session.cells.clone();
         let opened_range = session.range;
+        let info_lines = file_info_lines(&session.base);
         let cell_rpm = Channel::ALL.map(|ch| cell_rpm_values(&session.base, session.software, ch));
         let cell_load =
             Channel::ALL.map(|ch| cell_load_values(&session.base, session.software, ch));
@@ -1325,6 +1329,7 @@ impl TuneEditorUi {
             selection_slot: 0,
             selecting: false,
             cell_show: CellShow::Adjustment,
+            info_lines,
             set_value: 0.0,
         }
     }
@@ -1395,6 +1400,67 @@ fn detailed_spike_summary(session: &EditSession) -> String {
         }
     }
     out
+}
+
+/// The lines of the editor's information panel for a starting tune: engine
+/// hours, rev limit, fan temperatures and cold-start oil, each with whether
+/// it differs from the factory value for the file's software number. Empty
+/// if the file is not verified software.
+fn file_info_lines(image: &[u8]) -> Vec<(String, bool)> {
+    let Some(info) = file_info(image) else {
+        return Vec::new();
+    };
+    let factory = factory_file_info(image);
+    let cold = |i: &FileInfo| match i.cold_oil_below_c {
+        Some(t) => format!("{} cc/h below {t} \u{00B0}C", i.cold_oil_cc_h),
+        None => "off".to_string(),
+    };
+    let hours = match info.engine_minutes {
+        Some(m) => format!("Engine hours: {:.1}", m as f32 / 60.0),
+        None => "Engine hours: not recorded in this file".to_string(),
+    };
+    let mut lines = vec![(format!("This file (not editable).  {hours}"), false)];
+    let rev_changed = factory.is_some_and(|f| f.rev_limit_rpm != info.rev_limit_rpm);
+    lines.push((
+        match factory {
+            Some(f) if rev_changed => format!(
+                "Rev limit: {} RPM (factory {})",
+                info.rev_limit_rpm, f.rev_limit_rpm
+            ),
+            _ => format!("Rev limit: {} RPM", info.rev_limit_rpm),
+        },
+        rev_changed,
+    ));
+    let fan_changed = factory
+        .is_some_and(|f| (f.fan_on_c, f.fan_off_c) != (info.fan_on_c, info.fan_off_c));
+    lines.push((
+        match factory {
+            Some(f) if fan_changed => format!(
+                "Fan: on {} \u{00B0}C, off {} \u{00B0}C (factory {} / {})",
+                info.fan_on_c, info.fan_off_c, f.fan_on_c, f.fan_off_c
+            ),
+            _ => format!(
+                "Fan: on {} \u{00B0}C, off {} \u{00B0}C",
+                info.fan_on_c, info.fan_off_c
+            ),
+        },
+        fan_changed,
+    ));
+    let cold_changed = factory.is_some_and(|f| {
+        (f.cold_oil_below_c, f.cold_oil_cc_h) != (info.cold_oil_below_c, info.cold_oil_cc_h)
+    });
+    lines.push((
+        match factory {
+            Some(f) if cold_changed => format!(
+                "Cold-start oil: {} (factory {})",
+                cold(&info),
+                cold(&f)
+            ),
+            _ => format!("Cold-start oil: {}", cold(&info)),
+        },
+        cold_changed,
+    ));
+    lines
 }
 
 /// "Fuel Map 1", "Oil": a map as the editor names it.
@@ -1765,7 +1831,7 @@ fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map
         .id_salt("tune_editor_cells")
         .drag_to_scroll(false)
         .max_width((screen.width() - 70.0).max(300.0))
-        .max_height((screen.height() - 445.0).max(75.0))
+        .max_height((screen.height() - 470.0).max(55.0))
         .show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(total, egui::Sense::hover());
             let painter = ui.painter_at(area);
@@ -2031,33 +2097,57 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             };
-            if ed.session.readjusting {
-                ui.label(
-                    RichText::new(format!("Adjusting {}", name_of(&ed.session.opened_path)))
-                        .strong()
-                        .color(dark),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Values are totals against the starting tune, {}.",
-                        name_of(&ed.session.base_path)
-                    ))
-                    .color(dim),
-                );
-            } else {
-                ui.label(
-                    RichText::new(format!("Editing {}", name_of(&ed.session.base_path)))
-                        .strong()
-                        .color(dark),
-                );
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{}. Saving makes a new file; this one is not changed.",
-                    ed.session.software.name()
-                ))
-                .color(dim),
-            );
+            // The file's name on the left; on the right, things about it that
+            // are shown for information and cannot be changed here.
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    if ed.session.readjusting {
+                        ui.label(
+                            RichText::new(format!("Adjusting {}", name_of(&ed.session.opened_path)))
+                                .strong()
+                                .color(dark),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Values are totals against the starting tune, {}.",
+                                name_of(&ed.session.base_path)
+                            ))
+                            .color(dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Editing {}", name_of(&ed.session.base_path)))
+                                .strong()
+                                .color(dark),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}. Saving makes a new file; this one is not changed.",
+                            ed.session.software.name()
+                        ))
+                        .color(dim),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        for (i, (text, changed)) in ed.info_lines.iter().enumerate() {
+                            let colour = if *changed {
+                                Color32::from_rgb(225, 120, 0)
+                            } else if i == 0 {
+                                dark
+                            } else {
+                                dim
+                            };
+                            ui.label(RichText::new(text).color(colour).small()).on_hover_text(
+                                "Read from the starting tune, for information. The editor \
+                                 does not change these. Orange: not the factory value for \
+                                 this software number.",
+                            );
+                        }
+                    });
+                });
+            });
             // Stays on screen while the wider ignition limits are in force.
             if ed.session.range == LimitRange::Expert {
                 ui.label(
@@ -4912,6 +5002,35 @@ mod tests {
             assert!(w < 1500.0 || rect.width() > 1258.0);
         }
         assert!(detailed_spike_summary(&ed.session).contains("Ignition Map 2: 5 cell(s)"));
+        // The information panel: nothing for a file that is not verified
+        // software; for one that is, the values and what differs from factory.
+        assert!(file_info_lines(&vec![0u8; M3C_FLASH_SIZE]).is_empty());
+        let mut img = vec![0u8; M3C_FLASH_SIZE];
+        img[0x68F0..0x68FE].copy_from_slice(b"KM557EU2125103");
+        img[0xAE19..0xAE1C].copy_from_slice(&[127, 133, 130]);
+        for off in [0xAD83, 0xAD87, 0xAD9C, 0xADAE] {
+            img[off..off + 2].copy_from_slice(&11000u16.to_be_bytes());
+        }
+        img[0xADF1] = 50;
+        img[0xADF2..0xADF4].copy_from_slice(&65280u16.to_be_bytes());
+        img[0x3A04E..0x3A050].copy_from_slice(&3697u16.to_be_bytes());
+        img[0x3A03A..0x3A03C].copy_from_slice(&(0xFFFF - 3697u16).to_be_bytes());
+        let lines = file_info_lines(&img);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], ("This file (not editable).  Engine hours: 61.6".into(), false));
+        assert_eq!(lines[1], ("Rev limit: 11000 RPM".into(), false));
+        assert_eq!(
+            lines[2],
+            ("Fan: on 93 \u{00B0}C, off 87 \u{00B0}C (factory 90 / 85)".into(), true)
+        );
+        assert_eq!(
+            lines[3],
+            ("Cold-start oil: 255 cc/h below 10 \u{00B0}C".into(), false)
+        );
+        img[0x3A03A] ^= 1; // the record no longer checks out
+        assert!(file_info_lines(&img)[0].0.ends_with("not recorded in this file"));
+        ed.info_lines = lines;
+
         // The limits line comes from the range's table, and the expert range
         // draws with its warning line.
         let standard = ignition_limits_text(LimitRange::Standard);
@@ -4927,6 +5046,28 @@ mod tests {
         });
         assert!(!out.shapes.is_empty());
         assert_eq!(ed.session.range, LimitRange::Expert);
+        // With the information panel and the expert line both showing, the
+        // window still fits the smallest program window.
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(740.0, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw_tune_editor(ctx, &mut ed);
+                },
+            );
+        }
+        let rect = ctx
+            .memory(|m| m.area_rect(egui::Id::new("Tune Editor")))
+            .expect("the editor window");
+        println!("with panel and expert line, 740x520: {}x{}", rect.width(), rect.height());
+        assert!(rect.width() <= 740.0 && rect.height() <= 520.0, "{rect:?}");
         assert!(EXPERT_RANGE_WARNING.contains("21 degrees") && EXPERT_RANGE_WARNING.contains("-28 %"));
         assert_eq!(format_cell_adjustment(0.0), "0");
         assert_eq!(format_cell_adjustment(3.0), "+3");

@@ -95,6 +95,14 @@ saved with it remembers it. A shared adjustment that needs it says so, and
 asks before it loads: answer No and the values past the standard limits are
 pulled back to them.
 
+**Information about the file.** At the top right the editor shows, for
+information only, the engine hours the ECU had recorded when the file was
+read, the rev limit, the radiator fan temperatures and the cold-start oil
+setting. None of them can be changed there. A value that is not the factory
+one for the file's software number is shown in orange with the factory value
+beside it, so a change made outside the five maps the editor edits can be
+seen.
+
 **Start from a stock calibration.** The editor adds your values to what is
 already in the file. On a file that was tuned before, they stack on that tune,
 and engine damage can result. The editor compares the file's fuel, ignition and
