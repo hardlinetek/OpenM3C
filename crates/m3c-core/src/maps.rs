@@ -843,6 +843,123 @@ const STOCK_MAPS: [(&str, u32); 8] = [
     ("KM555EU2125103", 0xB3DE_6A8B),
 ];
 
+/// Settings and records of a file that the editor shows but does not change.
+/// They are read from fixed places that are the same in the 2020 and 2021+
+/// software (they are in both map definition files), and are shown so that a
+/// change made outside the five maps the editor edits can be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileInfo {
+    /// The coolant temperatures, in degrees C, at which the radiator fan
+    /// switches off and on, and the one for running it after shutdown.
+    pub fan_off_c: i32,
+    pub fan_on_c: i32,
+    pub fan_after_c: i32,
+    /// The rev limit in RPM: the lowest of the four thresholds the limiter uses.
+    pub rev_limit_rpm: u32,
+    /// The coolant temperature below which extra oil is given on a cold
+    /// start, or `None` if that is switched off.
+    pub cold_oil_below_c: Option<i32>,
+    /// How much extra oil that is, in cc per hour (0 if it is switched off).
+    pub cold_oil_cc_h: u32,
+    /// How long the engine has run, in minutes, as the ECU recorded it when
+    /// the file was read. `None` if the file holds no record that checks out
+    /// (a file put together from parts, for instance).
+    pub engine_minutes: Option<u32>,
+}
+
+const FAN_OFF_OFFSET: usize = 0xAE19;
+const REV_LIMIT_OFFSETS: [usize; 4] = [0xAD83, 0xAD87, 0xAD9C, 0xADAE];
+const COLD_OIL_TEMP_OFFSET: usize = 0xADF1;
+const COLD_OIL_FLOW_OFFSET: usize = 0xADF2;
+/// Temperatures are stored as degrees C plus 40.
+const TEMP_OFFSET_C: i32 = 40;
+/// The ECU keeps its running time in four records, written in turn. Each
+/// holds the minutes as a 16-bit number and, 20 bytes before it, the same
+/// number inverted, which is how a record that is whole is told from one
+/// that is erased or half written. These are the places of the minutes.
+const ENGINE_MINUTES_OFFSETS: [usize; 4] = [0x3A04E, 0x3A836, 0x3B04E, 0x3B836];
+const ENGINE_MINUTES_CHECK_BEFORE: usize = 0x14;
+
+/// How long the engine has run, in minutes: the largest of the records that
+/// check out (the time only goes up, so the largest is the latest).
+pub fn engine_minutes(image: &[u8]) -> Option<u32> {
+    let word = |off: usize| Some(((*image.get(off)? as u32) << 8) | *image.get(off + 1)? as u32);
+    ENGINE_MINUTES_OFFSETS
+        .iter()
+        .filter_map(|&off| {
+            let (minutes, check) = (word(off)?, word(off - ENGINE_MINUTES_CHECK_BEFORE)?);
+            (minutes != 0xFFFF && minutes + check == 0xFFFF).then_some(minutes)
+        })
+        .max()
+}
+
+/// Read the [`FileInfo`] of an image. `None` unless its calibration id is
+/// verified software, since the places are only known for that.
+pub fn file_info(image: &[u8]) -> Option<FileInfo> {
+    identify_cal_id(&extract_bin_cal_id(image))?;
+    if image.len() < M3C_FLASH_SIZE {
+        return None;
+    }
+    let temp = |off: usize| image[off] as i32 - TEMP_OFFSET_C;
+    let word = |off: usize| ((image[off] as u32) << 8) | image[off + 1] as u32;
+    // Cold-start oil is off if its flow is zero or its temperature is the
+    // lowest that can be stored.
+    let cold_on = word(COLD_OIL_FLOW_OFFSET) != 0 && image[COLD_OIL_TEMP_OFFSET] != 0;
+    Some(FileInfo {
+        fan_off_c: temp(FAN_OFF_OFFSET),
+        fan_on_c: temp(FAN_OFF_OFFSET + 1),
+        fan_after_c: temp(FAN_OFF_OFFSET + 2),
+        rev_limit_rpm: REV_LIMIT_OFFSETS
+            .iter()
+            .map(|&o| word(o))
+            .min()
+            .unwrap_or(0),
+        cold_oil_below_c: cold_on.then(|| temp(COLD_OIL_TEMP_OFFSET)),
+        // Stored in 256ths of a cc per hour.
+        cold_oil_cc_h: if cold_on {
+            word(COLD_OIL_FLOW_OFFSET) / 256
+        } else {
+            0
+        },
+        engine_minutes: engine_minutes(image),
+    })
+}
+
+/// What [`FileInfo`] holds in a stock file of each verified software number,
+/// from stock reads: (fan off, fan on, fan after, rev limit, cold-start oil).
+/// `KM557EU2025001` is taken to be as `2025002`; no stock read of it has
+/// been seen.
+type FactoryValues = (i32, i32, i32, u32, Option<i32>);
+const FACTORY_INFO: [(&str, FactoryValues); 8] = [
+    ("KM557EU2025001", (85, 90, 90, 11000, None)),
+    ("KM557EU2025002", (85, 90, 90, 11000, None)),
+    ("KM557EU2125101", (85, 90, 90, 11000, None)),
+    ("KM557EU2125102", (85, 90, 90, 11000, Some(10))),
+    ("KM557EU2125103", (85, 90, 90, 11000, Some(10))),
+    ("KM557EU2125104", (85, 90, 90, 10500, Some(10))),
+    ("KM555EU2125101", (85, 90, 90, 11000, None)),
+    ("KM555EU2125103", (85, 90, 90, 11000, Some(10))),
+];
+
+/// The factory settings for the software number of an image (its engine
+/// minutes are `None`: every bike has its own). `None` if the number is not
+/// verified.
+pub fn factory_file_info(image: &[u8]) -> Option<FileInfo> {
+    let cal_id = extract_bin_cal_id(image);
+    let &(_, (fan_off_c, fan_on_c, fan_after_c, rev_limit_rpm, cold_oil_below_c)) =
+        FACTORY_INFO.iter().find(|(id, _)| *id == cal_id)?;
+    Some(FileInfo {
+        fan_off_c,
+        fan_on_c,
+        fan_after_c,
+        rev_limit_rpm,
+        cold_oil_below_c,
+        // Where the factory file has it on, it is 255 cc per hour.
+        cold_oil_cc_h: if cold_oil_below_c.is_some() { 255 } else { 0 },
+        engine_minutes: None,
+    })
+}
+
 /// Whether an image still has the factory fuel, ignition and oil maps for its
 /// software number. The editor's values are added to whatever is in the file
 /// and its limits are measured from it, so on a file that was tuned before
@@ -2665,6 +2782,70 @@ mod tests {
             fill_table(&mut b, t, 100);
         }
         b
+    }
+
+    #[test]
+    fn file_information_is_read_not_changed() {
+        let put = |b: &mut [u8], off: usize, v: u32| {
+            b[off] = (v >> 8) as u8;
+            b[off + 1] = v as u8;
+        };
+        let mut b = editor_buf("KM557EU2125104", None);
+        b[0xAE19..0xAE1C].copy_from_slice(&[125, 130, 130]); // 85, 90, 90 C
+        for off in [0xAD83, 0xAD87, 0xAD9C, 0xADAE] {
+            put(&mut b, off, 10500);
+        }
+        b[0xADF1] = 50; // 10 C
+        put(&mut b, 0xADF2, 65280);
+        // No running-time record yet: the area is erased.
+        b[0x3A000..0x3C000].fill(0xFF);
+        let info = file_info(&b).unwrap();
+        assert_eq!(
+            (info.fan_off_c, info.fan_on_c, info.fan_after_c),
+            (85, 90, 90)
+        );
+        assert_eq!(info.rev_limit_rpm, 10500);
+        assert_eq!((info.cold_oil_below_c, info.cold_oil_cc_h), (Some(10), 255));
+        assert_eq!(info.engine_minutes, None);
+        // That is what the factory file of this number holds.
+        let factory = factory_file_info(&b).unwrap();
+        assert_eq!(factory, info);
+
+        // A tune that moves the fan and one rev threshold shows as different.
+        b[0xAE19] = 127;
+        b[0xAE1A] = 133;
+        put(&mut b, 0xAD9C, 11500);
+        // Halving the cold-start oil shows too.
+        put(&mut b, 0xADF2, 32000);
+        assert_eq!(file_info(&b).unwrap().cold_oil_cc_h, 125);
+        put(&mut b, 0xADF2, 0); // cold-start oil switched off
+        let tuned = file_info(&b).unwrap();
+        assert_eq!((tuned.fan_off_c, tuned.fan_on_c), (87, 93));
+        assert_eq!(tuned.rev_limit_rpm, 10500); // the lowest threshold still rules
+        assert_eq!((tuned.cold_oil_below_c, tuned.cold_oil_cc_h), (None, 0));
+        assert_ne!(tuned, factory);
+
+        // Running time: the largest record that checks out. 3697 minutes is
+        // 61.6 hours.
+        let record = |b: &mut [u8], off: usize, minutes: u32, good: bool| {
+            put(b, off, minutes);
+            put(b, off - 0x14, if good { 0xFFFF - minutes } else { 1234 });
+        };
+        record(&mut b, 0x3A04E, 3690, true);
+        record(&mut b, 0x3A836, 3697, true);
+        record(&mut b, 0x3B04E, 9999, false); // half written: not believed
+        assert_eq!(engine_minutes(&b), Some(3697));
+        assert_eq!(file_info(&b).unwrap().engine_minutes, Some(3697));
+        record(&mut b, 0x3B836, 0xFFFF, true); // erased: not a time
+        assert_eq!(engine_minutes(&b), Some(3697));
+        assert_eq!(engine_minutes(&b[..0x3A000]), None);
+
+        // Nothing is read from software that is not verified.
+        let other = editor_buf("KM557EU2125105", None);
+        assert!(file_info(&other).is_none() && factory_file_info(&other).is_none());
+        // 2020 and 250 numbers have their own factory values.
+        let old = factory_file_info(&editor_buf("KM557EU2025002", None)).unwrap();
+        assert_eq!((old.rev_limit_rpm, old.cold_oil_below_c), (11000, None));
     }
 
     #[test]
