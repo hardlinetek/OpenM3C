@@ -1279,6 +1279,10 @@ struct TuneEditorUi {
     info_lines: Vec<(String, bool)>,
     /// The value in the "Set to" box.
     set_value: f32,
+    /// The size of the Detailed grid the program window was last enlarged
+    /// for, so that it is done once per grid and not fought over if the user
+    /// then resizes the window.
+    auto_sized: Option<(usize, usize)>,
 }
 
 /// What each cell of the Detailed grid shows.
@@ -1331,6 +1335,7 @@ impl TuneEditorUi {
             cell_show: CellShow::Adjustment,
             info_lines,
             set_value: 0.0,
+            auto_sized: None,
         }
     }
 
@@ -1769,6 +1774,52 @@ fn format_map_value(ch: Channel, v: f32) -> String {
     }
 }
 
+/// The height of everything in the editor window other than the Detailed
+/// grid, with a little to spare: what the program window needs on top of the
+/// grid for it to be shown without scrolling.
+const DETAILED_VIEW_CHROME: f32 = 470.0;
+
+/// Ask for the program window to be made at least `want` in size (in points),
+/// never smaller than it is, and no larger than the monitor allows. Does
+/// nothing if the window is maximized or full screen, or already big enough.
+/// If the larger window would hang off the monitor it is moved back onto it.
+fn grow_window_to(ctx: &egui::Context, want: Vec2) {
+    let (inner, monitor, outer, fixed) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.inner_rect.map_or(i.screen_rect().size(), |r| r.size()),
+            v.monitor_size,
+            v.outer_rect,
+            v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false),
+        )
+    });
+    if fixed {
+        return;
+    }
+    // Room is left for the title bar and the taskbar.
+    let limit = monitor.map_or(want, |m| Vec2::new(m.x - 20.0, m.y - 80.0));
+    let target = Vec2::new(
+        inner.x.max(want.x.min(limit.x)),
+        inner.y.max(want.y.min(limit.y)),
+    );
+    if target.x <= inner.x && target.y <= inner.y {
+        return;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+    // Keep it on the monitor it is on, when that is the one at the origin
+    // (the size of any other is not known here).
+    if let (Some(outer), Some(m)) = (outer, monitor) {
+        let on_first = (0.0..m.x).contains(&outer.min.x) && (0.0..m.y).contains(&outer.min.y);
+        let pos = egui::pos2(
+            outer.min.x.min(m.x - target.x - 10.0).max(0.0),
+            outer.min.y.min(m.y - target.y - 70.0).max(0.0),
+        );
+        if on_first && pos != outer.min {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+        }
+    }
+}
+
 /// Draw the Detailed grid of map `map` of `ch`: one cell per cell of the
 /// map, a block selection, and the buttons that act on it.
 fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map: usize) {
@@ -1827,6 +1878,15 @@ fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map
     let shift = ui.input(|i| i.modifiers.shift);
     let pointer = ui.ctx().pointer_latest_pos();
     let primary_down = ui.input(|i| i.pointer.primary_down());
+    // The first time a grid of this size is shown, the program window is
+    // made large enough to show all of it, if the monitor has the room.
+    if ed.auto_sized != Some((loads, rpms)) {
+        ed.auto_sized = Some((loads, rpms));
+        grow_window_to(
+            ui.ctx(),
+            Vec2::new(total.x + 16.0 + 70.0, total.y + DETAILED_VIEW_CHROME + 6.0),
+        );
+    }
     // The window widens to show as much of the grid as the screen allows;
     // what does not fit scrolls.
     ui.set_min_width((total.x + 16.0).min(screen.width() - 70.0).max(300.0));
@@ -1834,7 +1894,7 @@ fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map
         .id_salt("tune_editor_cells")
         .drag_to_scroll(false)
         .max_width((screen.width() - 70.0).max(300.0))
-        .max_height((screen.height() - 470.0).max(55.0))
+        .max_height((screen.height() - DETAILED_VIEW_CHROME).max(55.0))
         .show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(total, egui::Sense::hover());
             let painter = ui.painter_at(area);
@@ -2271,6 +2331,9 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             if detailed {
                 draw_detailed_grid(ui, ed, ch, map);
             } else {
+            // Leaving the Detailed view: it may enlarge the window again
+            // the next time it is shown.
+            ed.auto_sized = None;
             let rows = ed.row_values[ch.index()].as_deref();
             let cols = ed.col_values[ch.index()].as_deref();
             let range = ed.session.range;
@@ -4993,6 +5056,58 @@ mod tests {
             assert!(!out.shapes.is_empty());
         }
         assert_eq!(ed.session.cells[slot].as_ref(), Some(&cells));
+        // The first time the grid is shown the program window is asked to
+        // grow to show all of it: 30 columns and 20 rows need 1344 by 854
+        // points. It is asked once, not every frame.
+        let sizes = |out: &egui::FullOutput| -> Vec<Vec2> {
+            out.viewport_output
+                .values()
+                .flat_map(|v| v.commands.iter())
+                .filter_map(|c| match c {
+                    egui::ViewportCommand::InnerSize(s) => Some(*s),
+                    _ => None,
+                })
+                .collect()
+        };
+        let small = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 610.0))),
+            ..Default::default()
+        };
+        ed.auto_sized = None;
+        let ctx = egui::Context::default();
+        let first = ctx.run(small(), |ctx| {
+            draw_tune_editor(ctx, &mut ed);
+        });
+        assert_eq!(sizes(&first), vec![Vec2::new(1344.0, 854.0)]);
+        let second = ctx.run(small(), |ctx| {
+            draw_tune_editor(ctx, &mut ed);
+        });
+        assert!(sizes(&second).is_empty());
+        // A window that is already large enough is left alone, and one on a
+        // small monitor is only taken as far as the monitor allows.
+        let ctx = egui::Context::default();
+        let none = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1600.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| grow_window_to(ctx, Vec2::new(1344.0, 848.0)),
+        );
+        assert!(sizes(&none).is_empty());
+        let ctx = egui::Context::default();
+        let mut input = small();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().monitor_size =
+            Some(Vec2::new(1280.0, 800.0));
+        let capped = ctx.run(input, |ctx| grow_window_to(ctx, Vec2::new(1344.0, 848.0)));
+        assert_eq!(sizes(&capped), vec![Vec2::new(1260.0, 720.0)]);
+        let ctx = egui::Context::default();
+        let mut input = small();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(true);
+        let maxed = ctx.run(input, |ctx| grow_window_to(ctx, Vec2::new(1344.0, 848.0)));
+        assert!(sizes(&maxed).is_empty());
         // The window with the largest grid (ignition, 30 by 20) fits the
         // program's default and smallest window sizes: the grid scrolls.
         for (w, h) in [(800.0, 610.0), (740.0, 520.0), (1600.0, 1000.0)] {
