@@ -55,6 +55,11 @@ pub const LOAD_ROWS: usize = 5;
 /// map's rows are bunched at low load (25 to 155 mg, then 360), so evenly
 /// spaced rows would miss most of them.
 pub const MAX_LOAD_ROWS: usize = 6;
+/// The most RPM columns any channel's grid has. Fuel and Ignition use
+/// [`RPM_COLS`], at the engine speeds in [`RPM_NODES`]. Oil uses the oil
+/// map's own eight RPM columns, so that each cell of the Oil grid is one cell
+/// of the oil map and an entry lands on it in full.
+pub const MAX_RPM_COLS: usize = 8;
 
 /// Engine speed of each grid column, and labels for both axes (low -> high).
 pub const RPM_NODES: [f32; RPM_COLS] = [1500.0, 3000.0, 5000.0, 7000.0, 9000.0, 11000.0];
@@ -108,8 +113,18 @@ impl Channel {
         }
     }
 
-    /// True if each grid row is one of the map's own load rows (Oil); false
-    /// if the rows are spread evenly across the load axis (Fuel, Ignition).
+    /// How many RPM columns this channel's grid has.
+    pub fn rpm_cols(self) -> usize {
+        match self {
+            Channel::Fuel | Channel::Ignition => RPM_COLS,
+            Channel::Oil => MAX_RPM_COLS,
+        }
+    }
+
+    /// True if the grid is the map itself, cell for cell (Oil): each row is
+    /// one of the map's load rows and each column one of its RPM columns.
+    /// False if the grid is a coarse one spread evenly across the map's axes
+    /// and interpolated onto it (Fuel, Ignition).
     pub fn rows_on_map(self) -> bool {
         self == Channel::Oil
     }
@@ -201,10 +216,11 @@ pub struct ChannelDef {
 
 /// The adjustment grid. Values are in the channel's unit (percent for Fuel and
 /// Oil, degrees for Ignition), indexed `[load][rpm]`. A channel uses the first
-/// [`Channel::load_rows`] rows; any others stay zero.
+/// [`Channel::load_rows`] rows and [`Channel::rpm_cols`] columns; any others
+/// stay zero.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Overlay {
-    pub adj: [[f32; RPM_COLS]; MAX_LOAD_ROWS],
+    pub adj: [[f32; MAX_RPM_COLS]; MAX_LOAD_ROWS],
 }
 
 impl Overlay {
@@ -212,28 +228,63 @@ impl Overlay {
         self.adj.iter().flatten().any(|&v| v != 0.0)
     }
 
-    /// A grid with `v` in every cell of its first `rows` rows.
-    pub fn filled(rows: usize, v: f32) -> Self {
+    /// A grid for `ch` with `v` in every cell the channel uses.
+    pub fn filled(ch: Channel, v: f32) -> Self {
         let mut ov = Overlay::default();
-        for row in ov.adj.iter_mut().take(rows) {
-            *row = [v; RPM_COLS];
+        for row in ov.adj.iter_mut().take(ch.load_rows()) {
+            row[..ch.rpm_cols()].fill(v);
         }
         ov
     }
 
-    /// The first `rows` rows, as they are written to an edit record.
-    fn to_rows(self, rows: usize) -> Vec<[f32; RPM_COLS]> {
-        self.adj[..rows].to_vec()
+    /// The first `rows` rows and `cols` columns, as written to an edit record.
+    fn to_rows(self, rows: usize, cols: usize) -> RawGrid {
+        self.adj[..rows]
+            .iter()
+            .map(|r| r[..cols].to_vec())
+            .collect()
     }
 
-    /// A grid from the rows of an edit record, which must number `rows`.
-    fn from_rows(v: &[[f32; RPM_COLS]], rows: usize) -> std::result::Result<Self, String> {
-        if v.len() != rows {
-            return Err(format!("a grid has {} rows, not {}", v.len(), rows));
+    /// A grid from the rows of an edit record, which must be `rows` by `cols`.
+    fn from_rows(v: &RawGrid, rows: usize, cols: usize) -> std::result::Result<Self, String> {
+        if v.len() != rows || v.iter().any(|r| r.len() != cols) {
+            return Err(format!("a grid is not {rows} rows of {cols}"));
         }
         let mut ov = Overlay::default();
-        ov.adj[..rows].copy_from_slice(v);
+        for (dst, src) in ov.adj.iter_mut().zip(v) {
+            dst[..cols].copy_from_slice(src);
+        }
         Ok(ov)
+    }
+}
+
+/// How the Oil grid of an edit record is laid out. It has changed twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OilLayout {
+    /// Record versions 1 and 2: five rows spread evenly across the load axis,
+    /// six columns at [`RPM_NODES`].
+    EvenRows,
+    /// Version 3: the map's six load rows, six columns at [`RPM_NODES`].
+    MapRows,
+    /// Version 4: the map itself, six load rows by eight RPM columns.
+    MapCells,
+}
+
+impl OilLayout {
+    fn dims(self) -> (usize, usize) {
+        match self {
+            OilLayout::EvenRows => (LOAD_ROWS, RPM_COLS),
+            OilLayout::MapRows => (MAX_LOAD_ROWS, RPM_COLS),
+            OilLayout::MapCells => (MAX_LOAD_ROWS, MAX_RPM_COLS),
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            OilLayout::EvenRows => 2,
+            OilLayout::MapRows => 3,
+            OilLayout::MapCells => 4,
+        }
     }
 }
 
@@ -653,22 +704,48 @@ pub fn load_row_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec
     )
 }
 
-/// Turn an Oil grid from an older edit record, whose five rows were spread
-/// evenly across the load axis, into the grid on the map's own load rows that
-/// does the same thing to the map. Values are rounded to whole percent.
-/// `None` if the oil map's load axis cannot be read.
-pub fn oil_grid_from_even_rows(image: &[u8], sw: EcuSoftware, old: &Overlay) -> Option<Overlay> {
-    let def = channel_def(sw, Channel::Oil);
-    let axis = read_axis(image, &def.tables.first()?.load_axis, 1.0)?;
-    if axis.len() != Channel::Oil.load_rows() {
+/// The engine speed each grid column of `ch` stands for. For Oil these are
+/// the oil map's own RPM columns, read from the image; for Fuel and Ignition
+/// they are [`RPM_NODES`]. `None` if the axis cannot be read.
+pub fn rpm_col_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec<f32>> {
+    if !ch.rows_on_map() {
+        return Some(RPM_NODES.to_vec());
+    }
+    let t = channel_def(sw, ch).tables.first()?;
+    let axis = read_axis(image, &t.rpm_axis, t.rpm_scale)?;
+    (axis.len() == ch.rpm_cols()).then_some(axis)
+}
+
+/// Turn an Oil grid from an older edit record into the cell-for-cell grid
+/// that does the same thing to the map: each cell gets what the old grid,
+/// interpolated the old way, gave that cell of the map. Values are rounded to
+/// whole percent. A grid already in [`OilLayout::MapCells`] is returned as it
+/// is. `None` if the oil map's axes cannot be read.
+pub fn oil_grid_from_older(
+    image: &[u8],
+    sw: EcuSoftware,
+    old: &Overlay,
+    layout: OilLayout,
+) -> Option<Overlay> {
+    if layout == OilLayout::MapCells {
+        return Some(*old);
+    }
+    let t = channel_def(sw, Channel::Oil).tables.first()?;
+    let load = read_axis(image, &t.load_axis, 1.0)?;
+    let rpm = read_axis(image, &t.rpm_axis, t.rpm_scale)?;
+    if load.len() != Channel::Oil.load_rows() || rpm.len() != Channel::Oil.rpm_cols() {
         return None;
     }
-    let (lo, span) = (axis[0], axis[axis.len() - 1] - axis[0]);
+    let (lo, span) = (load[0], load[load.len() - 1] - load[0]);
+    let (old_rows, _) = layout.dims();
     let mut out = Overlay::default();
-    for (i, row) in out.adj.iter_mut().take(axis.len()).enumerate() {
-        for (c, v) in row.iter_mut().enumerate() {
-            let rpm_n = c as f32 / (RPM_COLS - 1) as f32;
-            let at = sample_overlay(old, LOAD_ROWS, rpm_n, (axis[i] - lo) / span);
+    for (r, row) in out.adj.iter_mut().take(load.len()).enumerate() {
+        let load_n = match layout {
+            OilLayout::EvenRows => (load[r] - lo) / span,
+            _ => r as f32 / (load.len() - 1) as f32,
+        };
+        for (c, v) in row.iter_mut().take(rpm.len()).enumerate() {
+            let at = sample_overlay(old, old_rows, rpm_to_grid(rpm[c]), load_n);
             *v = snap_adjustment(Channel::Oil, at);
         }
     }
@@ -714,28 +791,26 @@ fn apply_table(
     }
     let load_lo = load_axis[0];
     let load_span = load_axis[load_axis.len() - 1] - load_lo;
-    // Where a load breakpoint falls down the grid: on its own row if the
-    // grid's rows are the map's rows, otherwise by its value along the axis.
+    // A grid that is the map itself is applied cell for cell. Otherwise each
+    // of the map's breakpoints is placed on the coarse grid by its value.
     let grid_rows = def.channel.load_rows();
-    let rows_on_map = def.channel.rows_on_map() && load_count == grid_rows;
-    let load_pos = |idx: usize| {
-        if rows_on_map {
-            idx as f32 / (grid_rows - 1) as f32
-        } else {
-            (load_axis[idx] - load_lo) / load_span
-        }
-    };
+    let cell_for_cell =
+        def.channel.rows_on_map() && load_count == grid_rows && rpm_count == def.channel.rpm_cols();
     let raw_max: i64 = if t.elem_bytes == 1 { 255 } else { 65535 };
 
     for r in 0..t.rows {
         for c in 0..t.cols {
             let (rpm_idx, load_idx) = if t.rpm_is_rows { (r, c) } else { (c, r) };
-            let value = sample_overlay(
-                ov,
-                grid_rows,
-                rpm_to_grid(rpm_axis[rpm_idx]),
-                load_pos(load_idx),
-            )
+            let value = if cell_for_cell {
+                ov.adj[load_idx][rpm_idx]
+            } else {
+                sample_overlay(
+                    ov,
+                    grid_rows,
+                    rpm_to_grid(rpm_axis[rpm_idx]),
+                    (load_axis[load_idx] - load_lo) / load_span,
+                )
+            }
             .clamp(def.min_adj, def.max_adj);
             if value == 0.0 {
                 continue;
@@ -840,16 +915,17 @@ pub fn image_fingerprint(data: &[u8]) -> u32 {
 /// either can be adjusted on the other.
 ///
 /// Record versions:
-/// * 3 - one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`); the oil
-///   grid has six rows, one for each load row of the oil map.
-/// * 2 - the same, but the oil grid had five rows spread evenly across the
-///   load axis.
+/// * 4 - one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`); the oil
+///   grid is the oil map itself, six load rows by eight RPM columns.
+/// * 3 - the oil grid had the map's six load rows but six columns at
+///   [`RPM_NODES`].
+/// * 2 - the oil grid had five rows spread evenly across the load axis.
 /// * 1 - one grid per channel (`fuel`, `ign`, `oil`), applied to both maps.
 ///
 /// Older versions are still read. Version 1 opens as the same grid on both
-/// maps, which is what was done to that tune. An evenly spaced oil grid is
-/// flagged with [`EditRecord::oil_rows_even`] and converted, once the starting
-/// tune is at hand, by [`oil_grid_from_even_rows`].
+/// maps, which is what was done to that tune. An older oil grid is marked by
+/// [`EditRecord::oil_layout`] and converted, once the starting tune is at
+/// hand, by [`oil_grid_from_older`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawEditRecord", into = "RawEditRecord")]
 pub struct EditRecord {
@@ -862,12 +938,12 @@ pub struct EditRecord {
     pub result_fp: u32,
     /// One grid per map, indexed by [`Channel::grid_index`].
     pub grids: [Overlay; GRID_COUNT],
-    /// True for a record read from version 1 or 2: the oil grid holds five
-    /// evenly spaced rows and must be converted before it is used.
-    pub oil_rows_even: bool,
+    /// How the oil grid is laid out. Anything but [`OilLayout::MapCells`]
+    /// must be converted before it is used.
+    pub oil_layout: OilLayout,
 }
 
-type RawGrid = Vec<[f32; RPM_COLS]>;
+type RawGrid = Vec<Vec<f32>>;
 
 /// The record as it is written to the `.adj` file.
 #[derive(Serialize, Deserialize)]
@@ -895,21 +971,20 @@ struct RawEditRecord {
 
 impl From<EditRecord> for RawEditRecord {
     fn from(r: EditRecord) -> Self {
-        let rows = |ch: Channel, map: usize| r.grids[ch.grid_index(map)].to_rows(ch.load_rows());
+        let rows = |ch: Channel, map: usize| {
+            Some(r.grids[ch.grid_index(map)].to_rows(ch.load_rows(), ch.rpm_cols()))
+        };
+        // An oil grid still in an older layout is written as it was read.
+        let (oil_rows, oil_cols) = r.oil_layout.dims();
         RawEditRecord {
-            v: Some(EditRecord::VERSION),
-            fuel1: Some(rows(Channel::Fuel, 0)),
-            fuel2: Some(rows(Channel::Fuel, 1)),
-            ign1: Some(rows(Channel::Ignition, 0)),
-            ign2: Some(rows(Channel::Ignition, 1)),
+            v: Some(r.oil_layout.version()),
+            fuel1: rows(Channel::Fuel, 0),
+            fuel2: rows(Channel::Fuel, 1),
+            ign1: rows(Channel::Ignition, 0),
+            ign2: rows(Channel::Ignition, 1),
             fuel: None,
             ign: None,
-            // A grid still in the old spacing is written as it was read.
-            oil: r.grids[4].to_rows(if r.oil_rows_even {
-                LOAD_ROWS
-            } else {
-                Channel::Oil.load_rows()
-            }),
+            oil: r.grids[4].to_rows(oil_rows, oil_cols),
             base: r.base,
             base_fp: r.base_fp,
             result_fp: r.result_fp,
@@ -921,52 +996,40 @@ impl TryFrom<RawEditRecord> for EditRecord {
     type Error = String;
 
     fn try_from(r: RawEditRecord) -> std::result::Result<Self, String> {
-        let five = |g: &RawGrid| Overlay::from_rows(g, LOAD_ROWS);
+        let coarse = |g: &RawGrid| Overlay::from_rows(g, LOAD_ROWS, RPM_COLS);
         let version = r.v.unwrap_or(1);
-        let (grids, oil_rows_even) = match version {
-            // Version 1: the one grid went into both maps.
-            1 => {
-                let (Some(fuel), Some(ign)) = (&r.fuel, &r.ign) else {
-                    return Err("the record has no fuel or ignition grid".into());
-                };
-                let (fuel, ign) = (five(fuel)?, five(ign)?);
-                ([fuel, fuel, ign, ign, five(&r.oil)?], true)
-            }
-            2 | EditRecord::VERSION => {
-                let (Some(f1), Some(f2), Some(i1), Some(i2)) =
-                    (&r.fuel1, &r.fuel2, &r.ign1, &r.ign2)
-                else {
-                    return Err("the record is missing a map's grid".into());
-                };
-                let even = version == 2;
-                let oil_rows = if even {
-                    LOAD_ROWS
-                } else {
-                    Channel::Oil.load_rows()
-                };
-                (
-                    [
-                        five(f1)?,
-                        five(f2)?,
-                        five(i1)?,
-                        five(i2)?,
-                        Overlay::from_rows(&r.oil, oil_rows)?,
-                    ],
-                    even,
-                )
-            }
+        let oil_layout = match version {
+            1 | 2 => OilLayout::EvenRows,
+            3 => OilLayout::MapRows,
+            EditRecord::VERSION => OilLayout::MapCells,
             v => {
                 return Err(format!(
                     "the record is version {v}, which this version of the editor does not know"
                 ))
             }
         };
+        let (oil_rows, oil_cols) = oil_layout.dims();
+        let oil = Overlay::from_rows(&r.oil, oil_rows, oil_cols)?;
+        let grids = if version == 1 {
+            // Version 1: the one grid went into both maps.
+            let (Some(fuel), Some(ign)) = (&r.fuel, &r.ign) else {
+                return Err("the record has no fuel or ignition grid".into());
+            };
+            let (fuel, ign) = (coarse(fuel)?, coarse(ign)?);
+            [fuel, fuel, ign, ign, oil]
+        } else {
+            let (Some(f1), Some(f2), Some(i1), Some(i2)) = (&r.fuel1, &r.fuel2, &r.ign1, &r.ign2)
+            else {
+                return Err("the record is missing a map's grid".into());
+            };
+            [coarse(f1)?, coarse(f2)?, coarse(i1)?, coarse(i2)?, oil]
+        };
         Ok(EditRecord {
             base: r.base,
             base_fp: r.base_fp,
             result_fp: r.result_fp,
             grids,
-            oil_rows_even,
+            oil_layout,
         })
     }
 }
@@ -975,7 +1038,7 @@ impl EditRecord {
     /// The handheld keeps tunes in this folder of its card.
     pub const CARD_TUNES_DIR: &'static str = "/tunes/";
     /// The record version this editor writes.
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 
     /// The grid for one map of a channel (`map` 0 is Map 1).
     pub fn grid(&self, ch: Channel, map: usize) -> &Overlay {
@@ -1023,7 +1086,9 @@ pub(crate) mod testutil {
     }
 
     pub(crate) fn uniform(v: f32) -> Overlay {
-        Overlay::filled(MAX_LOAD_ROWS, v)
+        Overlay {
+            adj: [[v; MAX_RPM_COLS]; MAX_LOAD_ROWS],
+        }
     }
 
     /// The axes of every map the editor changes, with the values found in the dumps.
@@ -1238,12 +1303,58 @@ mod tests {
         let mut img = std_buf();
         fill_table(&mut img, oil, 10000);
         let mut ov = Overlay::default();
-        ov.adj[4] = [110.0; RPM_COLS]; // the 155 mg row
+        ov.adj[4] = [110.0; MAX_RPM_COLS]; // the 155 mg row
         let st = apply_overlay(&mut img, Channel::Oil, 0, &ov).unwrap();
         assert_eq!(st.changed, oil.cols);
         assert!((st.min_applied - 110.0).abs() < 0.01 && (st.max_applied - 110.0).abs() < 0.01);
         let row = |r: usize| get16(&img, oil.data_offset + r * oil.cols * 2);
         assert_eq!((row(3), row(4), row(5)), (10000, 21000, 10000));
+
+        // Oil's columns are the oil map's own RPM columns too, so the Oil grid
+        // is the map itself: a value in one cell lands in that one map cell.
+        let oil_cols = rpm_col_values(&buf, EcuSoftware::Sw2021Plus, Channel::Oil).unwrap();
+        assert_eq!(
+            oil_cols,
+            [1792.0, 3008.0, 4544.0, 4992.0, 5504.0, 7488.0, 9024.0, 9984.0]
+        );
+        assert_eq!(
+            rpm_col_values(&buf, EcuSoftware::Sw2021Plus, Channel::Fuel).unwrap(),
+            RPM_NODES
+        );
+        assert_eq!((Channel::Oil.rpm_cols(), Channel::Fuel.rpm_cols()), (8, 6));
+        let mut one = std_buf();
+        fill_table(&mut one, oil, 10000);
+        let before = one.clone();
+        let mut ov = Overlay::default();
+        ov.adj[2][5] = 90.0; // 65 mg, 7488 RPM
+        let st = apply_overlay(&mut one, Channel::Oil, 0, &ov).unwrap();
+        assert_eq!(
+            (st.changed, st.min_applied, st.max_applied),
+            (1, 90.0, 90.0)
+        );
+        let off = oil.data_offset + (2 * oil.cols + 5) * 2;
+        assert_eq!(get16(&one, off), 19000);
+        assert_eq!(one[..off], before[..off]);
+        assert_eq!(one[off + 2..], before[off + 2..]);
+
+        // A grid from when oil had the map's rows but six columns at fixed
+        // engine speeds becomes the cell-for-cell grid that does the same:
+        // 90 % at 7000 RPM reached the 5504 column at 23 % and 7488 at 68 %.
+        let mut old = Overlay::default();
+        old.adj[2][3] = 90.0;
+        let made =
+            oil_grid_from_older(&buf, EcuSoftware::Sw2021Plus, &old, OilLayout::MapRows).unwrap();
+        assert_eq!(made.adj[2], [0.0, 0.0, 0.0, 0.0, 23.0, 68.0, 0.0, 0.0]);
+        assert!(made
+            .adj
+            .iter()
+            .enumerate()
+            .all(|(r, row)| r == 2 || row.iter().all(|&v| v == 0.0)));
+        // A grid already cell for cell is left as it is.
+        assert_eq!(
+            oil_grid_from_older(&buf, EcuSoftware::Sw2021Plus, &made, OilLayout::MapCells),
+            Some(made)
+        );
 
         // The rows' real values, for the editor to show.
         let rows = load_row_values(&buf, EcuSoftware::Sw2021Plus, Channel::Fuel).unwrap();
@@ -1517,7 +1628,7 @@ mod tests {
             base_fp: 0x1234_5678,
             result_fp: 0x9ABC_DEF0,
             grids,
-            oil_rows_even: false,
+            oil_layout: OilLayout::MapCells,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
         assert_eq!(rec.grid(Channel::Fuel, 0).adj[4][3], 5.0);
@@ -1526,7 +1637,7 @@ mod tests {
         // Written with one grid per map, and read back the same.
         let text = serde_json::to_string(&rec).unwrap();
         for key in [
-            "\"v\":3",
+            "\"v\":4",
             "\"fuel1\":",
             "\"fuel2\":",
             "\"ign1\":",
@@ -1540,8 +1651,9 @@ mod tests {
 
         // A record from before maps were separate: its one grid went into both
         // maps, and that is how it opens.
-        let zeros = serde_json::to_string(&Overlay::default().to_rows(LOAD_ROWS)).unwrap();
-        let five = serde_json::to_string(&ov.to_rows(LOAD_ROWS)).unwrap();
+        let zeros =
+            serde_json::to_string(&Overlay::default().to_rows(LOAD_ROWS, RPM_COLS)).unwrap();
+        let five = serde_json::to_string(&ov.to_rows(LOAD_ROWS, RPM_COLS)).unwrap();
         let old = format!(
             "{{\"base\":\"/tunes/ORIG_ABC.bin\",\"base_fp\":1,\"result_fp\":2,\"fuel\":{five},\"ign\":{zeros},\"oil\":{zeros}}}"
         );
@@ -1550,19 +1662,40 @@ mod tests {
         assert_eq!(old.grid(Channel::Fuel, 1).adj[4][3], 5.0);
         assert!(!old.grid(Channel::Ignition, 1).any_nonzero());
         // Its oil grid is in the old even spacing, to be converted on opening.
-        assert!(old.oil_rows_even);
-        // Version 3 writes five rows for fuel and ignition and six for oil.
-        let rows = |key: &str| {
+        assert_eq!(old.oil_layout, OilLayout::EvenRows);
+        // Version 4 writes five rows of six for fuel and ignition, and the
+        // oil map's own six rows of eight for oil.
+        let shape = |key: &str| {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-            v[key].as_array().unwrap().len()
+            let rows = v[key].as_array().unwrap();
+            (rows.len(), rows[0].as_array().unwrap().len())
         };
-        assert_eq!((rows("fuel1"), rows("ign2"), rows("oil")), (5, 5, 6));
-        assert!(!rec.oil_rows_even);
-        // A version 2 record has five oil rows; a grid of the wrong height is refused.
-        let v2 = text.replace("\"v\":3", "\"v\":2");
-        assert!(serde_json::from_str::<EditRecord>(&v2).is_err());
+        assert_eq!(
+            (shape("fuel1"), shape("ign2"), shape("oil")),
+            ((5, 6), (5, 6), (6, 8))
+        );
+        assert_eq!(rec.oil_layout, OilLayout::MapCells);
+        // Each older version has its own oil shape, and a grid of the wrong
+        // shape for its version is refused.
+        for v in [2, 3] {
+            let wrong = text.replace("\"v\":4", &format!("\"v\":{v}"));
+            assert!(serde_json::from_str::<EditRecord>(&wrong).is_err(), "v{v}");
+        }
+        let row6 = "[0.0,0.0,0.0,0.0,0.0,0.0]";
+        let oil_at = text.find("\"oil\":").unwrap();
+        let with_oil = |v: u32, rows: usize| {
+            let oil = vec![row6; rows].join(",");
+            format!("{}\"oil\":[{}]}}", &text[..oil_at], oil)
+                .replace("\"v\":4", &format!("\"v\":{v}"))
+        };
+        let v3: EditRecord = serde_json::from_str(&with_oil(3, 6)).unwrap();
+        assert_eq!(v3.oil_layout, OilLayout::MapRows);
+        let v2: EditRecord = serde_json::from_str(&with_oil(2, 5)).unwrap();
+        assert_eq!(v2.oil_layout, OilLayout::EvenRows);
+        // An older record is written back in the layout it was read in.
+        assert!(serde_json::to_string(&v3).unwrap().contains("\"v\":3"));
         // A record this editor does not understand is refused, not guessed at.
-        let newer = text.replace("\"v\":3", "\"v\":4");
+        let newer = text.replace("\"v\":4", "\"v\":5");
         assert!(serde_json::from_str::<EditRecord>(&newer).is_err());
         let partial = text.replace("\"ign2\":", "\"ign9\":");
         assert!(serde_json::from_str::<EditRecord>(&partial).is_err());

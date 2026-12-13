@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, image_fingerprint, oil_grid_from_even_rows, ApplyStats, Channel,
-    EcuSoftware, EditRecord, Overlay, GRID_COUNT, GRID_SLOTS,
+    apply_overlay, check_editable, image_fingerprint, oil_grid_from_older, ApplyStats, Channel,
+    EcuSoftware, EditRecord, OilLayout, Overlay, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -116,14 +116,14 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
             )));
         }
         let software = check_editable(&base)?;
-        // A record from before the oil grid sat on the map's own load rows:
-        // bring its oil grid over, so it shows what was done to the map.
+        // A record from before the oil grid was the oil map itself: bring its
+        // oil grid over, so it shows what was done to each cell of the map.
         let mut grids = rec.grids;
-        if rec.oil_rows_even {
+        if rec.oil_layout != OilLayout::MapCells {
             let slot = Channel::Oil.grid_index(0);
-            grids[slot] =
-                oil_grid_from_even_rows(&base, software, &grids[slot]).ok_or_else(|| {
-                    refuse("The oil map's load rows in the starting tune cannot be read".into())
+            grids[slot] = oil_grid_from_older(&base, software, &grids[slot], rec.oil_layout)
+                .ok_or_else(|| {
+                    refuse("The oil map's axes in the starting tune cannot be read".into())
                 })?;
         }
         return Ok(OpenOutcome::Ready(Box::new(EditSession {
@@ -242,7 +242,7 @@ impl EditSession {
             base_fp: built.base_fp,
             result_fp: image_fingerprint(&built.image),
             grids: built.grids,
-            oil_rows_even: false,
+            oil_layout: OilLayout::MapCells,
         };
         let text = serde_json::to_string(&rec)
             .map_err(|e| M3cError::Io(std::io::Error::other(e.to_string())))?;
@@ -310,7 +310,7 @@ mod tests {
         assert!(!s.grids[0].any_nonzero());
         assert!(matches!(s.build(), Err(M3cError::NotEditable(m)) if m == "No changes to save"));
 
-        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 5.0);
+        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(Channel::Fuel, 5.0);
         s.grids[Channel::Ignition.grid_index(0)].adj[4][4] = -1.0;
         let built = s.build().unwrap();
         assert!((fuel_pct(&built.image) - 5.0).abs() < 0.4);
@@ -333,7 +333,7 @@ mod tests {
         let text = std::fs::read_to_string(record_path(&edit1)).unwrap();
         assert!(text.contains("\"base\":\"/tunes/ORIG_BIKE.bin\""), "{text}");
         assert!(text.contains("\"base_fp\":") && text.contains("\"result_fp\":"));
-        assert!(text.contains("\"v\":3") && text.contains("\"fuel1\":[[5.0,"));
+        assert!(text.contains("\"v\":4") && text.contains("\"fuel1\":[[5.0,"));
         assert!(
             text.contains("\"fuel2\":[[0.0,")
                 && text.contains("\"ign2\":")
@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(again.base_path, stock_path);
         assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[0][0], 5.0);
         assert_eq!(again.grids[Channel::Ignition.grid_index(0)].adj[4][4], -1.0);
-        again.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 7.0);
+        again.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(Channel::Fuel, 7.0);
         let built2 = again.build().unwrap();
         assert!((fuel_pct(&built2.image) - 7.0).abs() < 0.4);
         let edit2 = dir.join(again.suggested_file_name());
@@ -378,8 +378,8 @@ mod tests {
 
         // Fuel on Map 1 and ignition on Map 2 only.
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
-        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 10.0);
-        s.grids[Channel::Ignition.grid_index(1)] = Overlay::filled(5, -1.0);
+        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(Channel::Fuel, 10.0);
+        s.grids[Channel::Ignition.grid_index(1)] = Overlay::filled(Channel::Ignition, -1.0);
         let built = s.build().unwrap();
         assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
         assert!(built.stats[Channel::Fuel.grid_index(1)].is_none());
@@ -398,8 +398,8 @@ mod tests {
         // A tune saved by the first editor: +5 % fuel in both maps, with the
         // old one-grid record beside it.
         let mut both = ready(open_for_editing(&stock_path, None).unwrap());
-        both.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 5.0);
-        both.grids[Channel::Fuel.grid_index(1)] = Overlay::filled(5, 5.0);
+        both.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(Channel::Fuel, 5.0);
+        both.grids[Channel::Fuel.grid_index(1)] = Overlay::filled(Channel::Fuel, 5.0);
         let old_image = both.build().unwrap().image;
         let old_path = dir.join("EDIT_OLD.bin");
         std::fs::write(&old_path, &old_image).unwrap();
@@ -525,7 +525,7 @@ mod tests {
 
         // +100 % on the fifth load row (155 mg) only, at every engine speed.
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
-        s.grids[Channel::Oil.grid_index(0)].adj[4] = [100.0; 6];
+        s.grids[Channel::Oil.grid_index(0)].adj[4] = [100.0; 8];
         let built = s.build().unwrap();
         for col in 0..oil.cols {
             assert_eq!(cell(&built.image, 4, col), 20000, "col {col}"); // in full
@@ -536,9 +536,9 @@ mod tests {
         let edit = dir.join("EDIT_ORIG_BIKE.bin");
         s.save(&built, &edit).unwrap();
         let text = std::fs::read_to_string(record_path(&edit)).unwrap();
-        assert!(text.contains("\"v\":3"));
+        assert!(text.contains("\"v\":4"));
         let again = ready(open_for_editing(&edit, None).unwrap());
-        assert_eq!(again.grids[Channel::Oil.grid_index(0)].adj[4], [100.0; 6]);
+        assert_eq!(again.grids[Channel::Oil.grid_index(0)].adj[4], [100.0; 8]);
         assert_eq!(again.build().unwrap().image, built.image);
 
         // A version 2 record: five evenly spaced rows, +100 % on the top one

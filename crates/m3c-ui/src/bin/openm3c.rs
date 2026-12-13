@@ -21,8 +21,8 @@ use m3c_core::flasher::{
 };
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
-    channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode,
-    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, RPM_COLS, RPM_LABELS, RPM_NODES,
+    channel_info, load_row_values, rpm_col_values, snap_adjustment, verified_software_list, AdjustMode,
+    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, RPM_LABELS, RPM_NODES,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1240,17 +1240,22 @@ struct TuneEditorUi {
     map: usize,
     /// The real load-axis value each grid row stands for, per channel.
     row_values: [Option<Vec<f32>>; 3],
+    /// The engine speed each grid column stands for, per channel.
+    col_values: [Option<Vec<f32>>; 3],
 }
 
 impl TuneEditorUi {
     fn new(session: EditSession) -> Self {
         let row_values =
             Channel::ALL.map(|ch| load_row_values(&session.base, session.software, ch));
+        let col_values =
+            Channel::ALL.map(|ch| rpm_col_values(&session.base, session.software, ch));
         Self {
             session,
             channel: Channel::Fuel,
             map: 0,
             row_values,
+            col_values,
         }
     }
 
@@ -1454,13 +1459,24 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             let def = channel_info(ch);
             let decimals = 0;
             let rows = ed.row_values[ch.index()].as_deref();
+            let cols = ed.col_values[ch.index()].as_deref();
+            // Eight oil columns fit the window with slightly narrower cells.
+            let cell_width = if ch.rpm_cols() > 6 { 66.0 } else { 84.0 };
             let grid = &mut ed.session.grids[ch.grid_index(map)];
             egui::Grid::new("tune_editor_grid")
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new(format!("{} \\ RPM", def.load_name)).color(dim).small());
-                    for c in 0..RPM_COLS {
-                        let rpm = if c == 0 {
+                    for c in 0..ch.rpm_cols() {
+                        // Oil's columns are the oil map's own RPM columns,
+                        // named by their value. Fuel and Ignition columns are
+                        // at fixed engine speeds.
+                        let rpm = if ch.rows_on_map() {
+                            match cols.and_then(|v| v.get(c)) {
+                                Some(v) => format!("{:.0}\nRPM", v),
+                                None => format!("col {}", c + 1),
+                            }
+                        } else if c == 0 {
                             format!("{}\nup to {:.0}", RPM_LABELS[c], RPM_NODES[c])
                         } else {
                             format!("{}\n{:.0}", RPM_LABELS[c], RPM_NODES[c])
@@ -1482,7 +1498,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                             (false, None) => LOAD_LABELS[r].to_string(),
                         };
                         ui.label(RichText::new(label).color(dim).small());
-                        for v in grid.adj[r].iter_mut() {
+                        for v in grid.adj[r].iter_mut().take(ch.rpm_cols()) {
                             // Blue adds (fuel, oil, advance), red takes away.
                             let colour = if *v > 0.0 {
                                 Color32::from_rgb(20, 90, 200)
@@ -1495,7 +1511,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                                 .scope(|ui| {
                                     ui.visuals_mut().override_text_color = Some(colour);
                                     ui.add_sized(
-                                        [84.0, 22.0],
+                                        [cell_width, 22.0],
                                         egui::DragValue::new(v)
                                             .speed(def.step_small as f64 * 0.2)
                                             .range(def.min_adj..=def.max_adj)
@@ -1526,7 +1542,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     map + 1,
                     2 - map
                 ),
-                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions. Each row is one of the map's own load rows, so a value lands on that row in full.".to_string(),
+                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions. Each cell is one cell of the map (its own load rows and RPM columns), so a value lands on it in full.".to_string(),
             };
             ui.label(RichText::new(note).color(dim).small());
             ui.label(
@@ -3752,6 +3768,9 @@ mod tests {
         ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0] = -1.0;
         ed.row_values[Channel::Fuel.index()] = Some(vec![0.0, 18.0, 36.0, 54.0, 72.0]);
         ed.row_values[Channel::Oil.index()] = Some(vec![25.0, 45.0, 65.0, 100.0, 155.0, 360.0]);
+        ed.col_values[Channel::Oil.index()] =
+            Some(vec![1792.0, 3008.0, 4544.0, 4992.0, 5504.0, 7488.0, 9024.0, 9984.0]);
+        ed.session.grids[Channel::Oil.grid_index(0)].adj[5][7] = 110.0;
         assert_eq!(map_name(Channel::Fuel, 1), "Fuel Map 2");
         assert_eq!(map_name(Channel::Oil, 0), "Oil");
         let ctx = egui::Context::default();
