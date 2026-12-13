@@ -91,6 +91,16 @@ and engine damage can result. The editor compares the file's fuel, ignition and
 oil maps with the factory ones for its software number, warns if they differ,
 and asks before opening it.
 
+**Shared adjustments.** *Share...* in the editor saves its values as a small
+`.m3cadj` file that someone else can *Load...* onto their own read. It holds
+the values, a name and notes, the software number and a fingerprint of the
+factory maps, and nothing about the bike (no VIN, key or file names). It can
+only be made from, and only loads onto, a starting tune with the same factory
+fuel, ignition and oil maps; a tune that was tuned before is refused. Loading
+only fills the editor: its values are held to the limits, you look them over,
+and you save a tune as usual. A shared file cannot prove who made it, so treat
+one from a stranger as you would any tune from a stranger.
+
 An edited tune remembers how it was made, in an `.adj` file beside it: the
 tune it started from and the grid that was applied. Opening an edited tune
 shows the values already entered, and saving applies the whole grid to the

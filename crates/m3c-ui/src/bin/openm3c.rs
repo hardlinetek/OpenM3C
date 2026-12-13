@@ -26,6 +26,9 @@ use m3c_core::flasher::{
     DEFAULT_MIN_VBATT_MV,
 };
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
+use m3c_core::share::{
+    SharedAdjustment, MAX_LABEL_CHARS, MAX_NOTES_CHARS, MAX_SHARED_BYTES, SHARED_EXTENSION,
+};
 use m3c_core::maps::{
     cell_max, channel_info, load_row_values, rpm_col_values, snap_adjustment, snap_cell,
     verified_software_list, AdjustMode, ADVANCE_FULL_RPM, ADVANCE_TIGHT_RPM, IGN_ADVANCE_HIGH_RPM,
@@ -1252,6 +1255,16 @@ struct TuneEditorUi {
     /// The grids as they were when the tune was opened, to tell whether
     /// anything has been entered that closing would lose.
     opened_grids: [m3c_core::maps::Overlay; GRID_COUNT],
+    /// The label being typed for a shared adjustment, while that form is open.
+    share_form: Option<ShareForm>,
+}
+
+/// What the user types to label a shared adjustment.
+#[derive(Default)]
+struct ShareForm {
+    name: String,
+    author: String,
+    notes: String,
 }
 
 impl TuneEditorUi {
@@ -1268,6 +1281,7 @@ impl TuneEditorUi {
             row_values,
             col_values,
             opened_grids,
+            share_form: None,
         }
     }
 
@@ -1405,6 +1419,136 @@ enum EditorAction {
     None,
     Save,
     Close,
+    /// Load a shared adjustment file into the grids.
+    LoadShared,
+    /// Open the form to share the values in the grids.
+    Share,
+}
+
+/// What the user asked for in the "Share adjustments" form this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShareFormAction {
+    None,
+    Save,
+    Cancel,
+}
+
+/// Draw the form that labels a shared adjustment.
+fn draw_share_form(ctx: &egui::Context, form: &mut ShareForm) -> ShareFormAction {
+    let mut open = true;
+    let mut action = ShareFormAction::None;
+    egui::Window::new("Share adjustments")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            let dim = Color32::from_rgb(90, 90, 90);
+            ui.label(
+                RichText::new(
+                    "Saves the values in the editor as a file someone else can load onto their \
+                     own stock read of the same software. Nothing about your bike is in it: no \
+                     VIN, no key, no file names.",
+                )
+                .color(dim),
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("share_form_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.name)
+                            .char_limit(MAX_LABEL_CHARS)
+                            .desired_width(340.0),
+                    );
+                    ui.end_row();
+                    ui.label("From");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.author)
+                            .char_limit(MAX_LABEL_CHARS)
+                            .desired_width(340.0),
+                    );
+                    ui.end_row();
+                    ui.label("Notes");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut form.notes)
+                            .char_limit(MAX_NOTES_CHARS)
+                            .desired_rows(4)
+                            .desired_width(340.0),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Whoever loads it sees these as written. Say what bike, fuel and exhaust it \
+                     was made for.",
+                )
+                .color(dim)
+                .small(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("  Cancel  ").clicked() {
+                        action = ShareFormAction::Cancel;
+                    }
+                    if ui.button("  Save shared file...  ").clicked() {
+                        action = ShareFormAction::Save;
+                    }
+                });
+            });
+        });
+    if !open {
+        action = ShareFormAction::Cancel;
+    }
+    action
+}
+
+/// What is shown before a shared adjustment is loaded: what the file says
+/// about itself, what it is for and how big its changes are. The labels are a
+/// stranger's text and are shown as that.
+fn shared_preview_text(adj: &SharedAdjustment, target_software: &str, replaces_values: bool) -> String {
+    let or_blank = |s: &str| if s.is_empty() { "(not given)".to_string() } else { s.to_string() };
+    let mut text = format!(
+        "Name: {}\nFrom: {}\nNotes: {}\n\nThese labels are as written in the file. They do not \
+         prove who made it.\n\nMade for: {}",
+        or_blank(&adj.name),
+        or_blank(&adj.author),
+        or_blank(&adj.notes),
+        adj.software
+    );
+    if adj.software != target_software {
+        text.push_str(&format!(
+            "\nYour tune is {target_software}, which has the same factory fuel, ignition and \
+             oil maps, so the result is the same."
+        ));
+    }
+    text.push_str("\n\nValues in the file:");
+    for (ch, map, lo, hi) in adj.ranges() {
+        text.push_str(&format!(
+            "\n  {}: {}{unit} to {}{unit}",
+            map_name(ch, map),
+            format_adjustment(ch, lo),
+            format_adjustment(ch, hi),
+            unit = unit_suffix(ch)
+        ));
+    }
+    text.push_str(
+        "\n\nLoading puts these values in the editor for you to look over. Nothing is saved \
+         until you save a tune.",
+    );
+    if replaces_values {
+        text.push_str("\n\nThe values now in the editor will be replaced.");
+    }
+    text.push_str(
+        "\n\nYou are trusting someone else's tune on your engine. Less fuel, less oil or more \
+         ignition advance can damage it.\n\nLoad these values?",
+    );
+    text
 }
 
 /// Draw the tune editor window for `ed` and apply edits to its grids.
@@ -1415,6 +1559,8 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
     let mut zero_map = false;
     let mut zero_all = false;
     let mut copy_to_other = false;
+    let mut load_shared_clicked = false;
+    let mut share_clicked = false;
     egui::Window::new("Tune Editor")
         .collapsible(false)
         .resizable(false)
@@ -1649,6 +1795,26 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     }
                 });
             });
+            // Values can be passed between riders as a small file. It only
+            // loads onto, and can only be made from, a stock calibration.
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Shared adjustments:").color(dim).small());
+                if ui
+                    .button("Load...")
+                    .on_hover_text("Load values someone shared with you (a .m3cadj file) into the editor.")
+                    .clicked()
+                {
+                    load_shared_clicked = true;
+                }
+                if ui
+                    .button("Share...")
+                    .on_hover_text("Save the values in the editor as a file someone else can load.")
+                    .clicked()
+                {
+                    share_clicked = true;
+                }
+            });
         });
 
     if zero_all {
@@ -1662,6 +1828,10 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
     }
     if save_clicked {
         EditorAction::Save
+    } else if load_shared_clicked {
+        EditorAction::LoadShared
+    } else if share_clicked {
+        EditorAction::Share
     } else if close_clicked || !open {
         EditorAction::Close
     } else {
@@ -2620,6 +2790,15 @@ impl OpenM3cApp {
         let Some(ed) = self.tune_editor.as_mut() else {
             return;
         };
+        // The share form sits over the editor while it is open.
+        if let Some(form) = ed.share_form.as_mut() {
+            match draw_share_form(ctx, form) {
+                ShareFormAction::Save => self.save_shared_adjustment(),
+                ShareFormAction::Cancel => ed.share_form = None,
+                ShareFormAction::None => {}
+            }
+            return;
+        }
         match draw_tune_editor(ctx, ed) {
             EditorAction::Save => self.save_tune_editor(),
             EditorAction::Close => {
@@ -2627,7 +2806,163 @@ impl OpenM3cApp {
                     self.tune_editor = None;
                 }
             }
+            EditorAction::LoadShared => self.load_shared_adjustment(),
+            EditorAction::Share => self.begin_share_adjustment(),
             EditorAction::None => {}
+        }
+    }
+
+    /// Open the form for sharing the editor's values, if they can be shared.
+    fn begin_share_adjustment(&mut self) {
+        let Some(ed) = self.tune_editor.as_mut() else {
+            return;
+        };
+        // Asked now, with empty labels, so a tune that cannot be shared says
+        // so before anything is typed.
+        match ed.session.share("", "", "", "") {
+            Ok(_) => ed.share_form = Some(ShareForm::default()),
+            Err(e) => self.error_popup = Some(("Share adjustments".into(), e.to_string())),
+        }
+    }
+
+    /// Write the editor's values, with the label from the form, as a shared file.
+    fn save_shared_adjustment(&mut self) {
+        let Some(ed) = self.tune_editor.as_mut() else {
+            return;
+        };
+        let Some(form) = ed.share_form.as_ref() else {
+            return;
+        };
+        let app = format!("OpenM3C {APP_VERSION}");
+        let adj = match ed.session.share(&form.name, &form.author, &form.notes, &app) {
+            Ok(a) => a,
+            Err(e) => {
+                ed.share_form = None;
+                self.error_popup = Some(("Share adjustments".into(), e.to_string()));
+                return;
+            }
+        };
+        // A file name from the label, kept to plain characters.
+        let stem: String = adj
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let stem = stem.trim_matches('_');
+        let default_name = format!(
+            "{}_{}.{SHARED_EXTENSION}",
+            adj.software,
+            if stem.is_empty() { "adjustment" } else { stem }
+        );
+        let Some(out) = rfd::FileDialog::new()
+            .set_title("Save the shared adjustment")
+            .set_file_name(&default_name)
+            .add_filter("M3C shared adjustment", &[SHARED_EXTENSION])
+            .save_file()
+        else {
+            return; // the form stays open
+        };
+        match std::fs::write(&out, adj.to_json()) {
+            Ok(()) => {
+                ed.share_form = None;
+                self.push_log(
+                    LogLevel::Success,
+                    &format!("Tune editor: shared adjustment saved to {}", out.display()),
+                );
+                self.info_popup = Some((
+                    "Share adjustments".into(),
+                    format!(
+                        "Saved:\n{}\n\nIt is for {} and loads only onto a stock calibration with \
+                         the same factory maps. Nothing about your bike is in it.",
+                        out.display(),
+                        adj.software
+                    ),
+                ));
+            }
+            Err(e) => {
+                let msg = format!("Could not save {}: {}", out.display(), e);
+                self.push_log(LogLevel::Error, &msg);
+                self.error_popup = Some(("Share adjustments".into(), msg));
+            }
+        }
+    }
+
+    /// Load a shared adjustment file into the editor's grids, after its
+    /// checks and a preview.
+    fn load_shared_adjustment(&mut self) {
+        let Some(ed) = self.tune_editor.as_mut() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Select the shared adjustment to load")
+            .add_filter("M3C shared adjustment", &[SHARED_EXTENSION])
+            .pick_file()
+        else {
+            return;
+        };
+        // Read no more than a shared file can be, parse it strictly, and
+        // check it against this tune before anything is shown as loadable.
+        let checked = std::fs::metadata(&path)
+            .map_err(M3cError::from)
+            .and_then(|m| {
+                if m.len() > MAX_SHARED_BYTES as u64 {
+                    Err(M3cError::NotEditable(
+                        "This file is too large to be a shared adjustment".into(),
+                    ))
+                } else {
+                    Ok(std::fs::read_to_string(&path)?)
+                }
+            })
+            .and_then(|text| SharedAdjustment::from_json(&text))
+            .and_then(|adj| ed.session.check_shared(&adj).map(|()| adj));
+        let adj = match checked {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = e.to_string();
+                self.push_log(
+                    LogLevel::Error,
+                    &format!("Tune editor: {} was not loaded: {}", path.display(), msg),
+                );
+                self.error_popup = Some(("Load shared adjustment".into(), format!("{msg}.")));
+                return;
+            }
+        };
+        let target = m3c_core::maps::extract_bin_cal_id(&ed.session.base);
+        let replaces = ed.session.grids.iter().any(|g| g.any_nonzero());
+        let go_on = rfd::MessageDialog::new()
+            .set_title("Load shared adjustment")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(shared_preview_text(&adj, &target, replaces))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if go_on != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        match ed.session.load_shared(&adj) {
+            Ok(report) => {
+                let mut msg = String::from(
+                    "Loaded the shared values into the editor. Look them over on each tab, \
+                     change what you want, then save a tune as usual.",
+                );
+                if report.reduced > 0 {
+                    msg.push_str(&format!(
+                        "\n\n{} value(s) in the file were past this editor's limits and were \
+                         pulled back to them.",
+                        report.reduced
+                    ));
+                }
+                self.push_log(
+                    LogLevel::Highlight,
+                    &format!(
+                        "Tune editor: loaded shared adjustment {} (made for {}; {} value(s) held to the limits)",
+                        path.display(),
+                        adj.software,
+                        report.reduced
+                    ),
+                );
+                self.info_popup = Some(("Load shared adjustment".into(), msg));
+            }
+            Err(e) => self.error_popup = Some(("Load shared adjustment".into(), e.to_string())),
         }
     }
 
@@ -3923,6 +4258,55 @@ mod tests {
         ed.channel = Channel::Oil;
         ed.map = 1;
         assert_eq!(ed.shown_map(), 0);
+    }
+
+    /// The preview before a shared adjustment is loaded says what the file
+    /// claims, what it is for and how big its changes are.
+    #[test]
+    fn shared_adjustment_preview_says_what_it_is() {
+        let mut grids: [m3c_core::maps::Overlay; GRID_COUNT] = Default::default();
+        grids[Channel::Fuel.grid_index(0)].adj[2][1] = 5.0;
+        grids[Channel::Ignition.grid_index(1)].adj[0][5] = -12.0;
+        let adj = SharedAdjustment {
+            software: "KM557EU2125103".into(),
+            maps_fp: 1,
+            name: "Woods map".into(),
+            author: String::new(),
+            notes: "More oil up top.".into(),
+            app: "OpenM3C".into(),
+            grids,
+        };
+        let same = shared_preview_text(&adj, "KM557EU2125103", false);
+        assert!(same.contains("Name: Woods map"));
+        assert!(same.contains("From: (not given)"));
+        assert!(same.contains("do not prove who made it"));
+        assert!(same.contains("Made for: KM557EU2125103"));
+        assert!(same.contains("Fuel Map 1: +0 % to +5 %"));
+        assert!(same.contains("Ignition Map 2: -12\u{00B0} to +0\u{00B0}"));
+        assert!(!same.contains("will be replaced") && !same.contains("same factory"));
+        assert!(same.ends_with("Load these values?"));
+        // Onto another number with the same factory maps, with values already
+        // in the editor: both are said.
+        let other = shared_preview_text(&adj, "KM557EU2125104", true);
+        assert!(other.contains("Your tune is KM557EU2125104, which has the same factory"));
+        assert!(other.contains("The values now in the editor will be replaced."));
+    }
+
+    /// The share form draws without a display.
+    #[test]
+    fn share_form_draws_headless() {
+        let mut form = ShareForm {
+            name: "Woods map".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut action = ShareFormAction::Cancel;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            action = draw_share_form(ctx, &mut form);
+        });
+        assert_eq!(action, ShareFormAction::None);
+        assert!(!out.shapes.is_empty());
+        assert_eq!(form.name, "Woods map");
     }
 
     /// Closing the editor warns only when something entered would be lost.

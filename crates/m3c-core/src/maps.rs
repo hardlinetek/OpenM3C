@@ -238,7 +238,7 @@ impl Overlay {
     }
 
     /// The first `rows` rows and `cols` columns, as written to an edit record.
-    fn to_rows(self, rows: usize, cols: usize) -> RawGrid {
+    pub(crate) fn to_rows(self, rows: usize, cols: usize) -> RawGrid {
         self.adj[..rows]
             .iter()
             .map(|r| r[..cols].to_vec())
@@ -246,7 +246,7 @@ impl Overlay {
     }
 
     /// A grid from the rows of an edit record, which must be `rows` by `cols`.
-    fn from_rows(v: &RawGrid, rows: usize, cols: usize) -> std::result::Result<Self, String> {
+    pub(crate) fn from_rows(v: &RawGrid, rows: usize, cols: usize) -> std::result::Result<Self, String> {
         if v.len() != rows || v.iter().any(|r| r.len() != cols) {
             return Err(format!("a grid is not {rows} rows of {cols}"));
         }
@@ -1125,7 +1125,7 @@ pub struct EditRecord {
     pub coarse_rows_even: bool,
 }
 
-type RawGrid = Vec<Vec<f32>>;
+pub(crate) type RawGrid = Vec<Vec<f32>>;
 
 /// The record as it is written to the `.adj` file.
 #[derive(Serialize, Deserialize)]

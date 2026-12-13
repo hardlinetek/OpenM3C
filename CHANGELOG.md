@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0
+
+Shared adjustments: the tune editor's values can be passed from one rider to another. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Share...** saves the values in the editor as a small file (`.m3cadj`) with a name, who it is from and notes. Nothing about your bike is in it: no VIN, no key, no file names. (The `.adj` record beside an edited tune is not for sharing: it names your starting tune, whose file name holds the VIN.)
+- **Load...** puts a shared file's values into the editor on your own read. You see what the file says about itself, what software it was made for and how big its changes are, and you choose whether to load it. Loading only fills the editor; you look the values over and save a tune as usual.
+- **Stock only, both ways.** The values only mean anything on top of the factory maps, so:
+  - a shared file can only be made from a starting tune that has the factory fuel, ignition and oil maps;
+  - it loads only onto a starting tune that has the same factory maps. That is the same software number, or another number that shares them (`KM557EU2025002`, `2125101` and `2125102` share one set; `2125103` and `2125104` another). The map axes are the same within a set, so the result is cell for cell the same.
+  - a tune that has been tuned before is refused, with the reason. There is no "load anyway".
+- **A shared file is not trusted.** It is read strictly, and anything that is not exactly a shared adjustment of a version this editor knows is refused. Its values are held to the editor's limits whatever the file says, and you are told how many were pulled back. Its labels are shown as plain short text and marked as what the file says: a shared file cannot prove who made it.
+
 ## 0.5.10
 
 A warning before a previously tuned file is edited. Nothing in the read, write or Identify path changed.
