@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.5
+
+### Tune Editor
+- **The program window grows to fit the Detailed view.** The first time a map is shown cell by cell, the window is made large enough to show every cell without scrolling (about 864 by 854 for a fuel map, 1344 by 854 for an ignition map), if the monitor has the room. It only ever grows, it is done once per grid so the window can still be resized by hand afterwards, and a maximized window is left alone. On a monitor too small for it the window goes as large as fits and the rest scrolls, as before.
+
 ## 0.7.4
 
 ### Tune Editor
