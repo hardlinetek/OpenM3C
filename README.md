@@ -52,7 +52,7 @@ repaired, and never changes the file you opened.
 | Channel | Maps changed | Unit | Limit per cell |
 |---|---|---|---|
 | Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +25 |
-| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -20 (retard); advance +8 up to 5000 RPM, +3 from 7000 RPM |
+| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -26 (retard); advance by engine speed: +10 to 5250 RPM, +14 from 5500 to 7000, +10 from 7500 to 8500, +3 from 9250 (more in the expert range) |
 | Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
 
 Fuel and Ignition have one map for each map-switch position. A **Map 1 / Map 2**
@@ -80,10 +80,18 @@ each value is applied as the nearest whole number of steps: 1 degree lands as
 0.94, 3 as 2.81, -9 as -8.91. The summary after saving shows what was applied.
 
 Ignition advance is limited by engine speed, because more advance is the
-direction that damages a two-stroke: up to +8 degrees at 5000 RPM and below,
-+3 degrees from 7000 RPM up, and a straight line between the two. The limit is
-applied to each cell of the map at that cell's own speed. Retard may go to -20
-degrees at any speed.
+direction that damages a two-stroke: up to +10 degrees to 5250 RPM, +14 from
+5500 to 7000, +10 from 7500 to 8500, +7 at 9000 and +3 from 9250 up, in
+straight lines between. The limit is applied to each cell of the map at that
+cell's own speed. Retard may go to -26 degrees at any speed.
+
+**Expert ignition range.** A checkbox on the Ignition tab allows more advance:
+up to +15 degrees to 5000 RPM, +21 from 6000 to 7000, +20 at 7500, +14 at
+8000, and the same +7 and +3 at the top. Nothing says
+those values are safe on any engine. The editor warns before turning it on and
+keeps a red line on screen while it is on. A tune saved with it remembers it.
+A shared adjustment that needs it says so, and asks before it loads: answer No
+and its ignition is pulled back to the standard limits.
 
 **Start from a stock calibration.** The editor adds your values to what is
 already in the file. On a file that was tuned before, they stack on that tune,

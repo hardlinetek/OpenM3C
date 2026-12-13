@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::editor::EditSession;
 use crate::maps::{
     cell_dims, cell_rpm_values, channel_info, clamp_adjustment, editor_maps_fingerprint,
-    extract_bin_cal_id, identify_cal_id, max_adjustment_at, snap_cell, CellGrid, Channel,
-    EditRecord, Overlay, RawGrid, GRID_COUNT, GRID_SLOTS,
+    extract_bin_cal_id, identify_cal_id, max_adjustment_in, snap_cell_in, CellGrid, Channel,
+    EditRecord, IgnRange, Overlay, RawGrid, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -67,6 +67,10 @@ pub struct SharedAdjustment {
     /// The Detailed grid of each map that has one, indexed like `grids`. A
     /// map with one is made from it and its coarse grid is not applied.
     pub cells: [Option<CellGrid>; GRID_COUNT],
+    /// True if an ignition value in it is past the standard limits, so it
+    /// needs the expert range ([`IgnRange::Expert`]) to load in full. Written
+    /// as `"expert": true`, and only then.
+    pub expert: bool,
 }
 
 /// The file as it is written.
@@ -100,6 +104,12 @@ struct RawShared {
     ign1c: Option<RawGrid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ign2c: Option<RawGrid>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    expert: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Cut a label from a shared file down to short plain text: no control
@@ -142,6 +152,7 @@ impl SharedAdjustment {
             fuel2c: self.cells[1].as_ref().map(CellGrid::to_rows),
             ign1c: self.cells[2].as_ref().map(CellGrid::to_rows),
             ign2c: self.cells[3].as_ref().map(CellGrid::to_rows),
+            expert: self.expert,
             software: self.software.clone(),
             maps_fp: self.maps_fp,
             name: self.name.clone(),
@@ -241,6 +252,7 @@ impl SharedAdjustment {
         }
         Ok(SharedAdjustment {
             cells,
+            expert: raw.expert,
             software,
             maps_fp: raw.maps_fp,
             name: clean_label(&raw.name, MAX_LABEL_CHARS),
@@ -274,10 +286,10 @@ impl SharedAdjustment {
 
 /// Hold every value of a Detailed grid to the limits of its own cell. Returns
 /// how many values were past them.
-fn hold_cells(ch: Channel, rpm: &[f32], grid: &mut CellGrid) -> usize {
+fn hold_cells(ch: Channel, rpm: &[f32], grid: &mut CellGrid, range: IgnRange) -> usize {
     let mut reduced = 0;
     for (i, v) in grid.v.iter_mut().enumerate() {
-        let held = clamp_adjustment(ch, *v).min(max_adjustment_at(ch, rpm[i % grid.rpms]));
+        let held = clamp_adjustment(ch, *v).min(max_adjustment_in(ch, rpm[i % grid.rpms], range));
         if held != *v {
             reduced += 1;
         }
@@ -318,7 +330,7 @@ impl EditSession {
         for (ch, map) in GRID_SLOTS {
             for row in grids[ch.grid_index(map)].adj.iter_mut() {
                 for (col, v) in row.iter_mut().enumerate() {
-                    *v = snap_cell(ch, col, *v);
+                    *v = snap_cell_in(ch, col, *v, self.range);
                 }
             }
         }
@@ -331,7 +343,7 @@ impl EditSession {
             };
             let rpm = cell_rpm_values(&self.base, self.software, ch)
                 .ok_or_else(|| refuse("The maps in the starting tune cannot be read"))?;
-            hold_cells(ch, &rpm, grid);
+            hold_cells(ch, &rpm, grid, self.range);
         }
         let any = GRID_SLOTS.into_iter().any(|(ch, map)| {
             let slot = ch.grid_index(map);
@@ -352,6 +364,10 @@ impl EditSession {
             author: clean_label(author, MAX_LABEL_CHARS),
             notes: clean_label(notes, MAX_NOTES_CHARS),
             app: clean_label(app, MAX_LABEL_CHARS),
+            // Marked as expert only if a value really is past the standard
+            // limits, so a tune that stays inside them loads anywhere.
+            expert: self.range == IgnRange::Expert
+                && self.ignition_values_past(IgnRange::Standard) > 0,
             grids,
             cells,
         })
@@ -383,8 +399,22 @@ impl EditSession {
     /// there, after [`EditSession::check_shared`]. Each value is rounded to
     /// the editor's whole numbers and held to its limits. Nothing is written:
     /// the tune is saved from the editor as usual.
-    pub fn load_shared(&mut self, adj: &SharedAdjustment) -> Result<LoadReport> {
+    ///
+    /// A file marked expert holds ignition values past the standard limits.
+    /// With `allow_expert` (only after the user has been warned and has
+    /// agreed) the expert range is put in force and they load in full;
+    /// without it they are pulled back to the standard limits and counted.
+    pub fn load_shared(
+        &mut self,
+        adj: &SharedAdjustment,
+        allow_expert: bool,
+    ) -> Result<LoadReport> {
         self.check_shared(adj)?;
+        let range = if adj.expert && allow_expert {
+            IgnRange::Expert
+        } else {
+            IgnRange::Standard
+        };
         let mut reduced = 0;
         let mut grids = adj.grids;
         for (ch, map) in GRID_SLOTS {
@@ -396,7 +426,7 @@ impl EditSession {
                     // limits of this cell allow.
                     let step = channel_info(ch).step_small;
                     let rounded = (*v / step).round() * step;
-                    let held = snap_cell(ch, col, *v);
+                    let held = snap_cell_in(ch, col, *v, range);
                     if held != rounded {
                         reduced += 1;
                     }
@@ -414,10 +444,11 @@ impl EditSession {
             if rpm.len() != grid.rpms || grid.v.len() != grid.loads * grid.rpms {
                 return Err(refuse("This shared adjustment is not laid out correctly"));
             }
-            reduced += hold_cells(ch, &rpm, grid);
+            reduced += hold_cells(ch, &rpm, grid, range);
         }
         self.grids = grids;
         self.cells = cells;
+        self.range = range;
         Ok(LoadReport {
             reduced,
             same_software: adj.software == extract_bin_cal_id(&self.base),
@@ -451,7 +482,89 @@ mod tests {
             stock_maps: stock,
             grids: [Overlay::default(); GRID_COUNT],
             cells: Default::default(),
+            range: IgnRange::Standard,
         }
+    }
+
+    /// Ignition past the standard limits travels only as an expert file, and
+    /// loads in full only when the expert range has been agreed to.
+    #[test]
+    fn the_expert_range_is_asked_for() {
+        let ign = Channel::Ignition.grid_index(0);
+        // Inside the standard limits, a tune made in the expert range is an
+        // ordinary file.
+        let mut author = session("KM557EU2125103", 120, true);
+        author.set_ignition_range(IgnRange::Expert);
+        author.grids[ign].adj[1][3] = 12.0; // 7000 RPM: standard allows 14
+        assert_eq!(author.ignition_values_past(IgnRange::Standard), 0);
+        let plain = author.share("a", "", "", "t").unwrap();
+        assert!(!plain.expert && !plain.to_json().contains("expert"));
+
+        // Past them, it is marked.
+        author.grids[ign].adj[1][3] = 20.0;
+        author.grids[ign].adj[0][0] = 15.0;
+        assert_eq!(author.ignition_values_past(IgnRange::Standard), 2);
+        let adj = author.share("a", "", "", "t").unwrap();
+        assert!(adj.expert);
+        let text = adj.to_json();
+        assert!(text.contains("\"expert\": true"));
+        let read = SharedAdjustment::from_json(&text).unwrap();
+        assert_eq!(read, adj);
+
+        // Not agreed to: held to the standard limits, and counted.
+        let mut rider = session("KM557EU2125104", 120, true);
+        let rep = rider.load_shared(&read, false).unwrap();
+        assert_eq!(rep.reduced, 2);
+        assert_eq!(rider.range, IgnRange::Standard);
+        assert_eq!(
+            (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
+            (14.0, 10.0)
+        );
+        // Agreed to: loaded in full, with the expert range in force.
+        let mut rider = session("KM557EU2125104", 120, true);
+        let rep = rider.load_shared(&read, true).unwrap();
+        assert_eq!(rep.reduced, 0);
+        assert_eq!(rider.range, IgnRange::Expert);
+        assert_eq!(
+            (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
+            (20.0, 15.0)
+        );
+        assert_eq!(
+            rider.build().unwrap().image[0x6950..0xBBF0],
+            author.build().unwrap().image[0x6950..0xBBF0]
+        );
+        // Going back to the standard range pulls the values back.
+        rider.set_ignition_range(IgnRange::Standard);
+        assert_eq!(
+            (rider.grids[ign].adj[1][3], rider.grids[ign].adj[0][0]),
+            (14.0, 10.0)
+        );
+        assert_eq!(rider.ignition_values_past(IgnRange::Standard), 0);
+        // Agreeing does nothing for a file that is not marked: a hand-edited
+        // file cannot get past the standard limits by leaving the mark off.
+        let mut unmarked = read.clone();
+        unmarked.expert = false;
+        let mut rider = session("KM557EU2125104", 120, true);
+        assert_eq!(rider.load_shared(&unmarked, true).unwrap().reduced, 2);
+        assert_eq!(rider.range, IgnRange::Standard);
+        // Even marked, nothing gets past the expert limits.
+        let mut over = read.clone();
+        over.grids[ign].adj[0][5] = 21.0; // 11000 RPM: 3 in both ranges
+        let mut rider = session("KM557EU2125104", 120, true);
+        assert_eq!(rider.load_shared(&over, true).unwrap().reduced, 1);
+        assert_eq!(rider.grids[ign].adj[0][5], 3.0);
+
+        // Detailed cells follow the same rule.
+        let mut d = session("KM557EU2125103", 120, true);
+        d.set_ignition_range(IgnRange::Expert);
+        d.make_detailed(Channel::Ignition, 0).unwrap();
+        d.cells[ign].as_mut().unwrap().set(0, 17, 21.0); // 6000 RPM
+        assert_eq!(d.ignition_values_past(IgnRange::Standard), 1);
+        let dj = d.share("d", "", "", "t").unwrap();
+        assert!(dj.expert);
+        let mut rider = session("KM557EU2125103", 120, true);
+        assert_eq!(rider.load_shared(&dj, false).unwrap().reduced, 1);
+        assert_eq!(rider.cells[ign].as_ref().unwrap().get(0, 17), 14.0);
     }
 
     #[test]
@@ -478,7 +591,7 @@ mod tests {
         assert_eq!(read, adj);
 
         let mut rider = session("KM557EU2125104", 120, true);
-        let rep = rider.load_shared(&read).unwrap();
+        let rep = rider.load_shared(&read, false).unwrap();
         assert_eq!(rep.reduced, 0);
         assert_eq!(rider.cells, author.cells);
         assert_eq!(
@@ -503,11 +616,11 @@ mod tests {
         ign.set(0, last, 8.0);
         ign.set(1, 0, 99.0);
         let mut rider = session("KM557EU2125103", 120, true);
-        assert_eq!(rider.load_shared(&edited).unwrap().reduced, 2);
+        assert_eq!(rider.load_shared(&edited, false).unwrap().reduced, 2);
         let got = rider.cells[Channel::Ignition.grid_index(1)]
             .as_ref()
             .unwrap();
-        assert_eq!((got.get(0, last), got.get(1, 0)), (3.0, 8.0));
+        assert_eq!((got.get(0, last), got.get(1, 0)), (3.0, 10.0));
 
         // A Detailed grid of the wrong size, or holding a non-number, is refused.
         let bad = text.replacen("\"fuel1c\":[[", "\"fuel1c\":[[0.0,", 1);
@@ -569,7 +682,7 @@ mod tests {
         // tune it makes is the tune the author made.
         let mut rider = session("KM557EU2125103", 120, true);
         rider.grids[Channel::Fuel.grid_index(1)].adj[0][0] = 9.0; // replaced by the load
-        let report = rider.load_shared(&adj).unwrap();
+        let report = rider.load_shared(&adj, false).unwrap();
         assert_eq!(
             report,
             LoadReport {
@@ -589,7 +702,7 @@ mod tests {
         // and says it came from a different number.
         let mut cousin = session("KM557EU2125104", 120, true);
         assert_eq!(
-            cousin.load_shared(&adj).unwrap(),
+            cousin.load_shared(&adj, false).unwrap(),
             LoadReport {
                 reduced: 0,
                 same_software: false
@@ -606,7 +719,7 @@ mod tests {
         // Onto a tune that has been tuned before: refused, nothing changed.
         let mut tuned = session("KM557EU2125103", 120, false);
         let before = tuned.grids;
-        let err = tuned.load_shared(&adj).unwrap_err().to_string();
+        let err = tuned.load_shared(&adj, false).unwrap_err().to_string();
         assert!(
             err.contains("only be loaded onto a stock calibration"),
             "{err}"
@@ -615,7 +728,7 @@ mod tests {
 
         // Onto stock software whose factory maps are different: refused.
         let mut other = session("KM557EU2125101", 90, true);
-        let err = other.load_shared(&adj).unwrap_err().to_string();
+        let err = other.load_shared(&adj, false).unwrap_err().to_string();
         assert!(err.contains("factory maps are not the same"), "{err}");
         assert!(!other.grids.iter().any(Overlay::any_nonzero));
 
@@ -646,13 +759,13 @@ mod tests {
         // Values past the limits are pulled back, and counted.
         let mut wild = adj.clone();
         wild.grids[Channel::Fuel.grid_index(0)].adj[0][0] = -80.0; // limit -10
-        wild.grids[Channel::Ignition.grid_index(0)].adj[0][4] = 8.0; // 9000 RPM: limit +3
+        wild.grids[Channel::Ignition.grid_index(0)].adj[0][4] = 8.0; // 9000 RPM: limit +7
         wild.grids[Channel::Ignition.grid_index(0)].adj[0][1] = 8.0; // 3000 RPM: allowed
         wild.grids[Channel::Oil.grid_index(0)].adj[0][0] = 4.4; // only rounded
         let mut rider = session("KM557EU2125103", 120, true);
-        assert_eq!(rider.load_shared(&wild).unwrap().reduced, 2);
+        assert_eq!(rider.load_shared(&wild, false).unwrap().reduced, 2);
         assert_eq!(rider.grids[Channel::Fuel.grid_index(0)].adj[0][0], -10.0);
-        assert_eq!(rider.grids[Channel::Ignition.grid_index(0)].adj[0][4], 3.0);
+        assert_eq!(rider.grids[Channel::Ignition.grid_index(0)].adj[0][4], 7.0);
         assert_eq!(rider.grids[Channel::Ignition.grid_index(0)].adj[0][1], 8.0);
         assert_eq!(rider.grids[Channel::Oil.grid_index(0)].adj[0][0], 4.0);
 
@@ -723,7 +836,7 @@ mod tests {
         let (mut loaded, mut other_number, mut refused_tuned, mut refused_maps) = (0, 0, 0, 0);
         for s in &sessions {
             let mut s = s.clone();
-            match s.load_shared(&adj) {
+            match s.load_shared(&adj, false) {
                 Ok(report) => {
                     loaded += 1;
                     other_number += usize::from(!report.same_software);

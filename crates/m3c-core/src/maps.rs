@@ -422,13 +422,14 @@ const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
     }
 }
 
-// Entered in whole degrees: up to 20 of retard, and of advance up to 8 at
-// 5000 RPM and below but only 3 from 7000 RPM up (see max_adjustment_at()).
+// Entered in whole degrees: up to 26 of retard, and of advance up to a limit
+// that depends on engine speed and on the range in use (see IgnRange). The
+// limits here are the widest of all; a cell's own limit is applied on top.
 // The map stores steps of 0.46875 deg, so each value is applied as the
 // nearest whole number of steps: 1 deg is 2 steps (0.94 deg), 3 deg is 6
-// steps (2.81 deg), 8 deg is 17 steps (7.97 deg), -20 deg is 43 steps
-// (20.16 deg). What is applied is never more than 0.25 deg from what was
-// entered.
+// steps (2.81 deg), 10 deg is 21 steps (9.84 deg), 14 deg is 30 steps
+// (14.06 deg), -26 deg is 55 steps (25.78 deg). What is applied is never
+// more than 0.25 deg from what was entered.
 const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
     ChannelDef {
         channel: Channel::Ignition,
@@ -436,8 +437,8 @@ const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
         mode: AdjustMode::Degrees,
         unit_per_raw: IGN_DEG_PER_RAW,
         raw_offset: 0.0,
-        min_adj: -20.0,
-        max_adj: IGN_ADVANCE_LOW_RPM,
+        min_adj: IGN_RETARD_LIMIT,
+        max_adj: IGN_ADVANCE_WIDEST,
         step_small: 1.0,
         step_large: 2.0,
         unit: "deg",
@@ -557,42 +558,116 @@ pub fn channel_info(ch: Channel) -> &'static ChannelDef {
 }
 
 /// Ignition advance is limited by engine speed. More advance is the direction
-/// that damages a two-stroke. Up
-/// to [`IGN_ADVANCE_LOW_RPM`] degrees may be added at [`ADVANCE_FULL_RPM`] and
-/// below, only [`IGN_ADVANCE_HIGH_RPM`] at [`ADVANCE_TIGHT_RPM`] and above,
-/// and in between the limit falls in a straight line from one to the other.
-pub const IGN_ADVANCE_LOW_RPM: f32 = 8.0;
-pub const IGN_ADVANCE_HIGH_RPM: f32 = 3.0;
-pub const ADVANCE_FULL_RPM: f32 = 5000.0;
-pub const ADVANCE_TIGHT_RPM: f32 = 7000.0;
+/// that damages a two-stroke, so the most is allowed in the mid-range and
+/// the least at the top.
+///
+/// * [`IgnRange::Standard`]: up to 10 degrees to 5250 RPM, 14 from 5500 to
+///   7000, 10 from 7500 to 8500, 7 at 9000 and 3 from 9250 up.
+/// * [`IgnRange::Expert`]: up to 15 degrees to 5000 RPM, 21 from 6000 to
+///   7000, 20 at 7500, 14 at 8000, and the same 7 and 3 at the top. It is
+///   only used when the user has asked for it and been warned.
+///
+/// Between the listed speeds the limit moves in a straight line. Retard is
+/// limited to 26 degrees at any speed in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnRange {
+    #[default]
+    Standard,
+    Expert,
+}
 
-/// The most that may be added to a cell of `ch` at engine speed `rpm`. Only
-/// Ignition depends on the speed; the others have one upper limit.
+const IGN_ADVANCE_STANDARD: [(f32, f32); 7] = [
+    (5250.0, 10.0),
+    (5500.0, 14.0),
+    (7000.0, 14.0),
+    (7500.0, 10.0),
+    (8500.0, 10.0),
+    (9000.0, 7.0),
+    (9250.0, 3.0),
+];
+const IGN_ADVANCE_EXPERT: [(f32, f32); 9] = [
+    (5000.0, 15.0),
+    (5250.0, 18.0),
+    (6000.0, 21.0),
+    (7000.0, 21.0),
+    (7500.0, 20.0),
+    (8000.0, 14.0),
+    (8500.0, 12.0),
+    (9000.0, 7.0),
+    (9250.0, 3.0),
+];
+/// The most advance either range allows anywhere, and the most retard.
+pub const IGN_ADVANCE_WIDEST: f32 = 21.0;
+pub const IGN_RETARD_LIMIT: f32 = -26.0;
+
+/// The advance limit of a range as (engine speed, degrees) points: the first
+/// holds for every lower speed and the last for every higher one.
+pub fn advance_table(range: IgnRange) -> &'static [(f32, f32)] {
+    match range {
+        IgnRange::Standard => &IGN_ADVANCE_STANDARD,
+        IgnRange::Expert => &IGN_ADVANCE_EXPERT,
+    }
+}
+
+/// The most that may be added to a cell of `ch` at engine speed `rpm` in
+/// `range`. Only Ignition depends on the speed and the range; the others have
+/// one upper limit.
+pub fn max_adjustment_in(ch: Channel, rpm: f32, range: IgnRange) -> f32 {
+    if ch != Channel::Ignition {
+        return channel_info(ch).max_adj;
+    }
+    let table = advance_table(range);
+    let (first, last) = (table[0], table[table.len() - 1]);
+    if rpm <= first.0 {
+        return first.1;
+    }
+    for pair in table.windows(2) {
+        let ((r0, a0), (r1, a1)) = (pair[0], pair[1]);
+        if rpm <= r1 {
+            return a0 + (a1 - a0) * (rpm - r0) / (r1 - r0);
+        }
+    }
+    last.1
+}
+
+/// [`max_adjustment_in`] the standard range.
 pub fn max_adjustment_at(ch: Channel, rpm: f32) -> f32 {
-    let def = channel_info(ch);
-    if ch != Channel::Ignition || rpm <= ADVANCE_FULL_RPM {
-        return def.max_adj;
+    max_adjustment_in(ch, rpm, IgnRange::Standard)
+}
+
+/// The most that may be added anywhere in `range`.
+pub fn widest_adjustment(ch: Channel, range: IgnRange) -> f32 {
+    if ch != Channel::Ignition {
+        return channel_info(ch).max_adj;
     }
-    if rpm >= ADVANCE_TIGHT_RPM {
-        return IGN_ADVANCE_HIGH_RPM;
-    }
-    let t = (rpm - ADVANCE_FULL_RPM) / (ADVANCE_TIGHT_RPM - ADVANCE_FULL_RPM);
-    def.max_adj + (IGN_ADVANCE_HIGH_RPM - def.max_adj) * t
+    advance_table(range)
+        .iter()
+        .fold(0.0, |m: f32, p| m.max(p.1))
 }
 
 /// The upper limit of a grid cell in column `col` of `ch`. Fuel and Ignition
 /// columns are at [`RPM_NODES`]; Oil has one limit for every cell.
-pub fn cell_max(ch: Channel, col: usize) -> f32 {
+pub fn cell_max_in(ch: Channel, col: usize, range: IgnRange) -> f32 {
     match RPM_NODES.get(col) {
-        Some(&rpm) if !ch.rows_on_map() => max_adjustment_at(ch, rpm),
+        Some(&rpm) if !ch.rows_on_map() => max_adjustment_in(ch, rpm, range),
         _ => channel_info(ch).max_adj,
     }
 }
 
+/// [`cell_max_in`] the standard range.
+pub fn cell_max(ch: Channel, col: usize) -> f32 {
+    cell_max_in(ch, col, IgnRange::Standard)
+}
+
 /// Round a grid value in column `col` to what the editor works in and keep
 /// it inside that cell's limits.
+pub fn snap_cell_in(ch: Channel, col: usize, value: f32, range: IgnRange) -> f32 {
+    snap_adjustment(ch, value).min(cell_max_in(ch, col, range))
+}
+
+/// [`snap_cell_in`] the standard range.
 pub fn snap_cell(ch: Channel, col: usize, value: f32) -> f32 {
-    snap_adjustment(ch, value).min(cell_max(ch, col))
+    snap_cell_in(ch, col, value, IgnRange::Standard)
 }
 
 /// Keep a grid value inside the channel's widest limits (see [`cell_max`]
@@ -1026,6 +1101,17 @@ pub fn cells_from_overlay(
     ch: Channel,
     ov: &Overlay,
 ) -> Option<CellGrid> {
+    cells_from_overlay_in(image, sw, ch, ov, IgnRange::Standard)
+}
+
+/// [`cells_from_overlay`] with the limits of `range`.
+pub fn cells_from_overlay_in(
+    image: &[u8],
+    sw: EcuSoftware,
+    ch: Channel,
+    ov: &Overlay,
+    range: IgnRange,
+) -> Option<CellGrid> {
     let (loads, rpms) = cell_dims(ch)?;
     let def = channel_def(sw, ch);
     let t = def.tables.first()?;
@@ -1041,7 +1127,7 @@ pub fn cells_from_overlay(
         let load_n = load_position(&row_loads, load);
         for (r, &rpm) in rpm_axis.iter().enumerate() {
             let v = sample_overlay(ov, grid_rows, rpm_to_grid(rpm), load_n)
-                .clamp(def.min_adj, max_adjustment_at(ch, rpm));
+                .clamp(def.min_adj, max_adjustment_in(ch, rpm, range));
             out.set(l, r, v);
         }
     }
@@ -1082,9 +1168,15 @@ pub fn cell_map_values(image: &[u8], sw: EcuSoftware, ch: Channel, map: usize) -
 /// Round a Detailed value to the editor's whole numbers and keep it inside
 /// the limits of a cell at engine speed `rpm`.
 pub fn snap_cell_value(ch: Channel, rpm: f32, value: f32) -> f32 {
+    snap_cell_value_in(ch, rpm, value, IgnRange::Standard)
+}
+
+/// [`snap_cell_value`] with the limits of `range`.
+pub fn snap_cell_value_in(ch: Channel, rpm: f32, value: f32, range: IgnRange) -> f32 {
     let def = channel_info(ch);
     let v = if value.is_finite() { value } else { 0.0 };
-    ((v / def.step_small).round() * def.step_small).clamp(def.min_adj, max_adjustment_at(ch, rpm))
+    ((v / def.step_small).round() * def.step_small)
+        .clamp(def.min_adj, max_adjustment_in(ch, rpm, range))
 }
 
 /// A block of cells of a Detailed grid, corners included.
@@ -1130,6 +1222,18 @@ pub enum CellOp {
 /// (`rpm_axis` is [`cell_rpm_values`]). A block that does not fit the grid is
 /// left alone.
 pub fn edit_cells(grid: &mut CellGrid, ch: Channel, rpm_axis: &[f32], rect: CellRect, op: CellOp) {
+    edit_cells_in(grid, ch, rpm_axis, rect, op, IgnRange::Standard)
+}
+
+/// [`edit_cells`] with the limits of `range`.
+pub fn edit_cells_in(
+    grid: &mut CellGrid,
+    ch: Channel,
+    rpm_axis: &[f32],
+    rect: CellRect,
+    op: CellOp,
+    range: IgnRange,
+) {
     if rect.load1 >= grid.loads
         || rect.rpm1 >= grid.rpms
         || rect.load0 > rect.load1
@@ -1196,7 +1300,7 @@ pub fn edit_cells(grid: &mut CellGrid, ch: Channel, rpm_axis: &[f32], rect: Cell
                     top + (bot - top) * tl
                 }
             };
-            grid.set(l, r, snap_cell_value(ch, rpm, new));
+            grid.set(l, r, snap_cell_value_in(ch, rpm, new, range));
         }
     }
 }
@@ -1254,6 +1358,7 @@ fn apply_table(
     t: &TableDef,
     ov: &Overlay,
     cells: Option<&CellGrid>,
+    range: IgnRange,
     stats: &mut ApplyStats,
 ) {
     // Where each of the table's RPM and load breakpoints falls on the grid.
@@ -1304,7 +1409,7 @@ fn apply_table(
             // engine speed of this cell of the map.
             .clamp(
                 def.min_adj,
-                max_adjustment_at(def.channel, rpm_axis[rpm_idx]),
+                max_adjustment_in(def.channel, rpm_axis[rpm_idx], range),
             );
             if value == 0.0 {
                 continue;
@@ -1366,7 +1471,18 @@ pub fn apply_overlay(
     map: usize,
     ov: &Overlay,
 ) -> Result<ApplyStats> {
-    apply_grid(image, ch, map, ov, None)
+    apply_grid(image, ch, map, ov, None, IgnRange::Standard)
+}
+
+/// [`apply_overlay`] with the limits of `range`.
+pub fn apply_overlay_in(
+    image: &mut [u8],
+    ch: Channel,
+    map: usize,
+    ov: &Overlay,
+    range: IgnRange,
+) -> Result<ApplyStats> {
+    apply_grid(image, ch, map, ov, None, range)
 }
 
 /// As [`apply_overlay`], from a Detailed grid: each value goes to its own
@@ -1378,6 +1494,17 @@ pub fn apply_cells(
     map: usize,
     cells: &CellGrid,
 ) -> Result<ApplyStats> {
+    apply_cells_in(image, ch, map, cells, IgnRange::Standard)
+}
+
+/// [`apply_cells`] with the limits of `range`.
+pub fn apply_cells_in(
+    image: &mut [u8],
+    ch: Channel,
+    map: usize,
+    cells: &CellGrid,
+    range: IgnRange,
+) -> Result<ApplyStats> {
     if cell_dims(ch) != Some((cells.loads, cells.rpms)) || cells.v.len() != cells.loads * cells.rpms
     {
         return Err(M3cError::NotEditable(format!(
@@ -1385,7 +1512,7 @@ pub fn apply_cells(
             channel_info(ch).name
         )));
     }
-    apply_grid(image, ch, map, &Overlay::default(), Some(cells))
+    apply_grid(image, ch, map, &Overlay::default(), Some(cells), range)
 }
 
 fn apply_grid(
@@ -1394,6 +1521,7 @@ fn apply_grid(
     map: usize,
     ov: &Overlay,
     cells: Option<&CellGrid>,
+    range: IgnRange,
 ) -> Result<ApplyStats> {
     let software = check_editable(image)?;
     let def = channel_def(software, ch);
@@ -1411,7 +1539,7 @@ fn apply_grid(
         min_applied: 0.0,
         max_applied: 0.0,
     };
-    apply_table(image, def, table, ov, cells, &mut stats);
+    apply_table(image, def, table, ov, cells, range, &mut stats);
     Ok(stats)
 }
 
@@ -1473,6 +1601,9 @@ pub struct EditRecord {
     /// The Detailed grid of each map that has one, indexed like `grids`. A
     /// map with one is made from it and its coarse grid is not applied.
     pub cells: [Option<CellGrid>; GRID_COUNT],
+    /// Which ignition limits the values were entered under. Written as
+    /// `"expert": true`, and only when it is the expert range.
+    pub range: IgnRange,
     /// How the oil grid is laid out. Anything but [`OilLayout::MapCells`]
     /// must be converted before it is used.
     pub oil_layout: OilLayout,
@@ -1515,6 +1646,13 @@ struct RawEditRecord {
     ign1c: Option<RawGrid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ign2c: Option<RawGrid>,
+    // The expert ignition range was in use.
+    #[serde(default, skip_serializing_if = "is_false")]
+    expert: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl From<EditRecord> for RawEditRecord {
@@ -1537,6 +1675,7 @@ impl From<EditRecord> for RawEditRecord {
             fuel2c: r.cells[1].as_ref().map(CellGrid::to_rows),
             ign1c: r.cells[2].as_ref().map(CellGrid::to_rows),
             ign2c: r.cells[3].as_ref().map(CellGrid::to_rows),
+            expert: r.range == IgnRange::Expert,
             fuel1: rows(Channel::Fuel, 0),
             fuel2: rows(Channel::Fuel, 1),
             ign1: rows(Channel::Ignition, 0),
@@ -1599,6 +1738,11 @@ impl TryFrom<RawEditRecord> for EditRecord {
             result_fp: r.result_fp,
             grids,
             cells,
+            range: if r.expert {
+                IgnRange::Expert
+            } else {
+                IgnRange::Standard
+            },
             oil_layout,
             coarse_rows_even: version < EditRecord::VERSION,
         })
@@ -1631,7 +1775,7 @@ impl EditRecord {
                 for (col, v) in row.iter_mut().enumerate() {
                     // Whole numbers too: records written before ignition was
                     // entered in whole degrees hold values such as 0.9375.
-                    *v = snap_cell(ch, col, if v.is_finite() { *v } else { 0.0 });
+                    *v = snap_cell_in(ch, col, if v.is_finite() { *v } else { 0.0 }, self.range);
                 }
             }
             // Detailed values are held to the widest limits here, and to the
@@ -1640,7 +1784,8 @@ impl EditRecord {
             // holds the in-between values that view gave each cell.
             if let Some(g) = &mut self.cells[ch.grid_index(map)] {
                 for v in g.v.iter_mut() {
-                    *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
+                    *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 })
+                        .min(widest_adjustment(ch, self.range));
                 }
             }
         }
@@ -1792,22 +1937,81 @@ mod tests {
         assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -10.0);
         assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 110.0);
         assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -10.0);
-        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 8.0); // advance, at its widest
-        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -20.0); // retard
-                                                                       // Ignition advance is limited by engine speed: 8 degrees up to 5000
-                                                                       // RPM, 3 from 7000 RPM, falling in a straight line between.
-        assert_eq!(max_adjustment_at(Channel::Ignition, 1000.0), 8.0);
-        assert_eq!(max_adjustment_at(Channel::Ignition, 5000.0), 8.0);
-        assert_eq!(max_adjustment_at(Channel::Ignition, 6000.0), 5.5);
-        assert_eq!(max_adjustment_at(Channel::Ignition, 7000.0), 3.0);
-        assert_eq!(max_adjustment_at(Channel::Ignition, 11000.0), 3.0);
+        assert_eq!(clamp_adjustment(Channel::Ignition, 30.0), 21.0); // advance, at its widest
+        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -26.0); // retard
+                                                                       // Ignition advance is limited by engine speed. The standard range:
+                                                                       // 10 degrees to 5250 RPM, 14 from 5500 to 7000, 10 from 7500 to 8500,
+                                                                       // 7 at 9000 and 3 from 9250, in straight lines between.
+        for (rpm, deg) in [
+            (1000.0, 10.0),
+            (5250.0, 10.0),
+            (5375.0, 12.0),
+            (5500.0, 14.0),
+            (7000.0, 14.0),
+            (7250.0, 12.0),
+            (7500.0, 10.0),
+            (8500.0, 10.0),
+            (9000.0, 7.0),
+            (9250.0, 3.0),
+            (11000.0, 3.0),
+        ] {
+            assert_eq!(max_adjustment_at(Channel::Ignition, rpm), deg, "{rpm}");
+        }
+        // The expert range, which is only used when asked for.
+        for (rpm, deg) in [
+            (1000.0, 15.0),
+            (5000.0, 15.0),
+            (5125.0, 16.5),
+            (6000.0, 21.0),
+            (7000.0, 21.0),
+            (7500.0, 20.0),
+            (8000.0, 14.0),
+            (9000.0, 7.0),
+            (9250.0, 3.0),
+            (11000.0, 3.0),
+        ] {
+            assert_eq!(
+                max_adjustment_in(Channel::Ignition, rpm, IgnRange::Expert),
+                deg,
+                "{rpm}"
+            );
+        }
+        // The expert range is never tighter than the standard one.
+        for rpm in (1000..=11000).step_by(50) {
+            let r = rpm as f32;
+            assert!(
+                max_adjustment_in(Channel::Ignition, r, IgnRange::Expert)
+                    >= max_adjustment_at(Channel::Ignition, r)
+            );
+        }
+        assert_eq!(
+            widest_adjustment(Channel::Ignition, IgnRange::Standard),
+            14.0
+        );
+        assert_eq!(
+            widest_adjustment(Channel::Ignition, IgnRange::Expert),
+            IGN_ADVANCE_WIDEST
+        );
+        assert_eq!(widest_adjustment(Channel::Oil, IgnRange::Expert), 110.0);
         assert_eq!(max_adjustment_at(Channel::Fuel, 11000.0), 25.0);
+        assert_eq!(
+            max_adjustment_in(Channel::Fuel, 6000.0, IgnRange::Expert),
+            25.0
+        );
         let cols: Vec<f32> = (0..6).map(|c| cell_max(Channel::Ignition, c)).collect();
-        assert_eq!(cols, [8.0, 8.0, 8.0, 3.0, 3.0, 3.0]);
+        assert_eq!(cols, [10.0, 10.0, 10.0, 14.0, 7.0, 3.0]);
+        let cols: Vec<f32> = (0..6)
+            .map(|c| cell_max_in(Channel::Ignition, c, IgnRange::Expert))
+            .collect();
+        assert_eq!(cols, [15.0, 15.0, 15.0, 21.0, 7.0, 3.0]);
         assert_eq!(cell_max(Channel::Oil, 7), 110.0);
-        assert_eq!(snap_cell(Channel::Ignition, 2, 9.4), 8.0);
-        assert_eq!(snap_cell(Channel::Ignition, 3, 9.4), 3.0);
-        assert_eq!(snap_cell(Channel::Ignition, 3, -30.0), -20.0);
+        assert_eq!(snap_cell(Channel::Ignition, 2, 12.4), 10.0);
+        assert_eq!(
+            snap_cell_in(Channel::Ignition, 2, 12.4, IgnRange::Expert),
+            12.0
+        );
+        assert_eq!(snap_cell(Channel::Ignition, 5, 9.4), 3.0);
+        assert_eq!(snap_cell(Channel::Ignition, 3, -30.0), -26.0);
         assert_eq!(snap_cell(Channel::Fuel, 5, 99.0), 25.0);
         // Typed values are snapped to what can be stored.
         assert_eq!(snap_adjustment(Channel::Ignition, 0.9375), 1.0);
@@ -1855,20 +2059,22 @@ mod tests {
 
         // Whole degrees are applied as the nearest whole number of steps:
         // never more than a quarter of a degree from what was entered, and
-        // the limits are 6 steps of advance and 19 of retard.
+        // the widest limits are 21 degrees of advance and 26 of retard.
         assert_eq!(
             (ign.min_adj, ign.max_adj, ign.step_small),
-            (-20.0, 8.0, 1.0)
+            (-26.0, 21.0, 1.0)
         );
         for (deg, steps) in [
             (1, 2),
             (2, 4),
             (3, 6),
             (8, 17),
+            (10, 21),
             (-1, -2),
             (-4, -9),
             (-9, -19),
             (-20, -43),
+            (-26, -55),
         ] {
             let mut img = std_buf();
             fill_table(&mut img, &ign.tables[0], 100);
@@ -2070,26 +2276,42 @@ mod tests {
             apply_overlay(&mut tune, Channel::Ignition, 0, &advance).unwrap();
         }
         assert!((fuel_pct(&tune) + 10.0).abs() < 0.4);
-        // 1000 RPM: 100 + 17 steps, 8 deg, the advance limit low down.
-        assert_eq!(tune[0x7AA5], 117);
+        // 1000 RPM: 100 + 21 steps, 10 deg, the advance limit low down.
+        assert_eq!(tune[0x7AA5], 121);
         // 11000 RPM: 100 + 6 steps, 2.8 deg, the advance limit at the top.
         assert_eq!(tune[0x7AA5 + 29 * 20], 106);
 
-        // Asking for 8 degrees everywhere gives 8 only where it is allowed:
-        // the limit of each cell of the map follows its own engine speed, so
-        // the cells between 5000 and 7000 RPM are held to what lies between.
+        // Asking for the most everywhere gives each cell of the map the
+        // limit of its own engine speed.
         let mut img = start.clone();
-        apply_overlay(&mut img, Channel::Ignition, 0, &uniform(8.0)).unwrap();
-        let steps = |rpm_row: usize| img[0x7AA5 + rpm_row * 20 + 3] as i32 - 100;
-        assert_eq!(steps(14), 17); // 5000 RPM: 8 deg
-        assert_eq!(steps(17), 12); // 6000 RPM: held to 5.5 deg
-        assert_eq!(steps(18), 9); // 6500 RPM: held to 4.25 deg
-        assert_eq!(steps(19), 6); // 7000 RPM: held to 3 deg
-        assert_eq!(steps(27), 6); // 10000 RPM
-                                  // Retard is the same at every speed.
+        apply_overlay(&mut img, Channel::Ignition, 0, &uniform(21.0)).unwrap();
+        let steps = |img: &[u8], rpm_row: usize| img[0x7AA5 + rpm_row * 20 + 3] as i32 - 100;
+        assert_eq!(steps(&img, 14), 21); // 5000 RPM: 10 deg
+        assert_eq!(steps(&img, 17), 30); // 6000 RPM: 14 deg
+        assert_eq!(steps(&img, 19), 30); // 7000 RPM: 14 deg
+        assert_eq!(steps(&img, 20), 21); // 7500 RPM: 10 deg
+        assert_eq!(steps(&img, 23), 15); // 9000 RPM: 7 deg
+        assert_eq!(steps(&img, 24), 6); // 9250 RPM: 3 deg
+        assert_eq!(steps(&img, 27), 6); // 10000 RPM
+                                        // The expert range allows more, except at the top.
+        let mut img = start.clone();
+        apply_overlay_in(
+            &mut img,
+            Channel::Ignition,
+            0,
+            &uniform(21.0),
+            IgnRange::Expert,
+        )
+        .unwrap();
+        assert_eq!(steps(&img, 14), 32); // 5000 RPM: 15 deg
+        assert_eq!(steps(&img, 17), 45); // 6000 RPM: 21 deg
+        assert_eq!(steps(&img, 20), 43); // 7500 RPM: 20 deg
+        assert_eq!(steps(&img, 23), 15); // 9000 RPM: 7 deg
+        assert_eq!(steps(&img, 27), 6); // 10000 RPM: 3 deg
+                                        // Retard is the same at every speed, in both.
         let mut img = start.clone();
         apply_overlay(&mut img, Channel::Ignition, 0, &uniform(-99.0)).unwrap();
-        assert!((0..30).all(|r| img[0x7AA5 + r * 20] == 100 - 43));
+        assert!((0..30).all(|r| img[0x7AA5 + r * 20] == 100 - 55));
 
         // The fingerprint that ties an edit record to its files notices any change.
         assert_eq!(image_fingerprint(&start), image_fingerprint(&start.clone()));
@@ -2406,18 +2628,28 @@ mod tests {
         let all = CellRect::between((0, 0), (19, 29));
 
         // Advance is held by each cell's own engine speed.
-        edit_cells(&mut g, Channel::Ignition, &rpm, all, CellOp::Set(8.0));
+        edit_cells(&mut g, Channel::Ignition, &rpm, all, CellOp::Set(30.0));
         for (c, &r) in rpm.iter().enumerate() {
             assert_eq!(g.get(7, c), max_adjustment_at(Channel::Ignition, r));
         }
-        assert_eq!((g.get(0, 0), g.get(0, 29)), (8.0, 3.0));
+        assert_eq!((g.get(0, 0), g.get(0, 29)), (10.0, 3.0));
+        let mut x = CellGrid::zero(20, 30);
+        edit_cells_in(
+            &mut x,
+            Channel::Ignition,
+            &rpm,
+            all,
+            CellOp::Set(30.0),
+            IgnRange::Expert,
+        );
+        assert_eq!((x.get(0, 0), x.get(0, 17), x.get(0, 29)), (15.0, 21.0, 3.0));
         // Retard stops at the limit; whole numbers only.
         edit_cells(&mut g, Channel::Ignition, &rpm, all, CellOp::Add(-40.0));
-        assert!(g.v.iter().all(|&v| v == -20.0));
+        assert!(g.v.iter().all(|&v| v == -26.0));
         let one = CellRect::between((4, 4), (4, 4));
         edit_cells(&mut g, Channel::Ignition, &rpm, one, CellOp::Set(2.4));
         assert_eq!(g.get(4, 4), 2.0);
-        assert_eq!(g.get(4, 5), -20.0);
+        assert_eq!(g.get(4, 5), -26.0);
 
         // Blend fills a block evenly between its corners.
         let frpm = cell_rpm_values(&base, sw, Channel::Fuel).unwrap();
@@ -2479,6 +2711,7 @@ mod tests {
             result_fp: 2,
             grids: [Overlay::default(); GRID_COUNT],
             cells,
+            range: IgnRange::Standard,
             oil_layout: OilLayout::MapCells,
             coarse_rows_even: false,
         };
@@ -2492,7 +2725,18 @@ mod tests {
         let got = back.cells[Channel::Ignition.grid_index(1)]
             .as_ref()
             .unwrap();
-        assert_eq!((got.get(19, 29), got.get(0, 0)), (2.5, 8.0));
+        assert_eq!((got.get(19, 29), got.get(0, 0)), (2.5, 14.0));
+        // The range the values were entered under is kept, and written only
+        // when it is the expert one.
+        assert!(!text.contains("expert"));
+        let mut wide = rec.clone();
+        wide.range = IgnRange::Expert;
+        let wide_text = serde_json::to_string(&wide).unwrap();
+        assert!(wide_text.contains("\"expert\":true"));
+        let mut wide_back: EditRecord = serde_json::from_str(&wide_text).unwrap();
+        assert_eq!(wide_back.range, IgnRange::Expert);
+        wide_back.clamp_to_limits();
+        assert_eq!(wide_back.cells[3].as_ref().unwrap().get(0, 0), 21.0);
 
         // A grid of the wrong size is refused; an unknown version too.
         let bad = text.replacen("\"ign2c\":[[", "\"ign2c\":[[0.0,", 1);
@@ -2518,6 +2762,7 @@ mod tests {
             grids,
             oil_layout: OilLayout::MapCells,
             cells: Default::default(),
+            range: IgnRange::Standard,
             coarse_rows_even: false,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
@@ -2607,8 +2852,8 @@ mod tests {
         wild.clamp_to_limits();
         assert_eq!(wild.grids[1].adj[0][0], -10.0);
         assert_eq!(wild.grids[2].adj[0][0], 0.0);
-        assert_eq!(wild.grids[3].adj[0][0], 8.0);
-        assert_eq!(wild.grids[3].adj[0][4], 3.0);
+        assert_eq!(wild.grids[3].adj[0][0], 10.0);
+        assert_eq!(wild.grids[3].adj[0][4], 7.0);
         // Values from before whole degrees are brought to whole degrees.
         let mut old = rec.clone();
         old.grids[2].adj[1][1] = 0.9375;
