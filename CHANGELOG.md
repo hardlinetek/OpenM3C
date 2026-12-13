@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.8
+
+A warning before unsaved tune editor values are lost. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Closing with unsaved values asks first.** If values have been entered and not saved as a tune, closing the Tune Editor (its Close button or the X), opening another tune in it, or closing OpenM3C itself now asks "Close the Tune Editor and lose them?". Before, they were discarded without a word. Nothing is asked when no value has changed since the tune was opened.
+
 ## 0.5.7
 
 Wording and labels only. Nothing in the read, write or Identify path changed, and the tune editor applies values exactly as 0.5.6 does.
