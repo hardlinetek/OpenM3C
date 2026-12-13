@@ -30,9 +30,11 @@ use m3c_core::share::{
     SharedAdjustment, MAX_LABEL_CHARS, MAX_NOTES_CHARS, MAX_SHARED_BYTES, SHARED_EXTENSION,
 };
 use m3c_core::maps::{
-    cell_max, channel_info, load_row_values, rpm_col_values, snap_adjustment, snap_cell,
-    verified_software_list, AdjustMode, ADVANCE_FULL_RPM, ADVANCE_TIGHT_RPM, IGN_ADVANCE_HIGH_RPM,
-    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS,
+    apply_cells, cell_load_values, cell_map_values, cell_max, cell_rpm_values, cells_from_overlay,
+    channel_info, edit_cells, load_row_values, max_adjustment_at, rpm_col_values, snap_adjustment,
+    snap_cell, spike_cells, spike_threshold, verified_software_list, AdjustMode, ApplyStats,
+    CellGrid, CellOp, CellRect, Channel, ADVANCE_FULL_RPM, ADVANCE_TIGHT_RPM, GRID_COUNT,
+    GRID_SLOTS, IGN_ADVANCE_HIGH_RPM, LOAD_LABELS,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1255,8 +1257,35 @@ struct TuneEditorUi {
     /// The grids as they were when the tune was opened, to tell whether
     /// anything has been entered that closing would lose.
     opened_grids: [m3c_core::maps::Overlay; GRID_COUNT],
+    opened_cells: [Option<CellGrid>; GRID_COUNT],
     /// The label being typed for a shared adjustment, while that form is open.
     share_form: Option<ShareForm>,
+    /// The engine speed of each column, and the load of each row, of the
+    /// Detailed grid, per channel.
+    cell_rpm: [Option<Vec<f32>>; 3],
+    cell_load: [Option<Vec<f32>>; 3],
+    /// The block of cells selected in the Detailed grid: the cell first
+    /// picked and the cell at the opposite corner, each as (load, rpm), and
+    /// the grid they belong to.
+    selection: Option<((usize, usize), (usize, usize))>,
+    selection_slot: usize,
+    /// True while a block is being dragged out.
+    selecting: bool,
+    /// What the Detailed grid's cells show.
+    cell_show: CellShow,
+    /// The value in the "Set to" box.
+    set_value: f32,
+}
+
+/// What each cell of the Detailed grid shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellShow {
+    /// The adjustment entered.
+    Adjustment,
+    /// What the map will hold once it is applied.
+    Result,
+    /// What the starting tune's map holds.
+    Stock,
 }
 
 /// What the user types to label a shared adjustment.
@@ -1274,6 +1303,10 @@ impl TuneEditorUi {
         let col_values =
             Channel::ALL.map(|ch| rpm_col_values(&session.base, session.software, ch));
         let opened_grids = session.grids;
+        let opened_cells = session.cells.clone();
+        let cell_rpm = Channel::ALL.map(|ch| cell_rpm_values(&session.base, session.software, ch));
+        let cell_load =
+            Channel::ALL.map(|ch| cell_load_values(&session.base, session.software, ch));
         Self {
             session,
             channel: Channel::Fuel,
@@ -1281,8 +1314,37 @@ impl TuneEditorUi {
             row_values,
             col_values,
             opened_grids,
+            opened_cells,
             share_form: None,
+            cell_rpm,
+            cell_load,
+            selection: None,
+            selection_slot: 0,
+            selecting: false,
+            cell_show: CellShow::Adjustment,
+            set_value: 0.0,
         }
+    }
+
+    /// The selected block of the grid in `slot`, if there is one.
+    fn selected_rect(&self, slot: usize) -> Option<CellRect> {
+        match self.selection {
+            Some((a, b)) if self.selection_slot == slot => Some(CellRect::between(a, b)),
+            _ => None,
+        }
+    }
+
+    /// True if the Detailed grid of a map still holds exactly what its
+    /// Simple grid gives, so going back to Simple loses nothing.
+    fn cells_match_simple(&self, ch: Channel, map: usize) -> bool {
+        let slot = ch.grid_index(map);
+        let from_simple = cells_from_overlay(
+            &self.session.base,
+            self.session.software,
+            ch,
+            &self.session.grids[slot],
+        );
+        self.session.cells[slot] == from_simple
     }
 
     /// True if the grids differ from how the tune was opened, so closing now
@@ -1291,6 +1353,14 @@ impl TuneEditorUi {
     fn has_unsaved_changes(&self) -> bool {
         GRID_SLOTS.iter().any(|&(ch, map)| {
             let slot = ch.grid_index(map);
+            // A map taken to the Detailed view and not touched is unchanged;
+            // the same map with a cell edited is not.
+            match (&self.session.cells[slot], &self.opened_cells[slot]) {
+                (Some(now), Some(then)) => return now != then,
+                (Some(_), None) => return !self.cells_match_simple(ch, map),
+                (None, Some(_)) => return true,
+                (None, None) => {}
+            }
             let now = self.session.grids[slot].adj.iter().flatten();
             let then = self.opened_grids[slot].adj.iter().flatten();
             now.zip(then)
@@ -1302,6 +1372,22 @@ impl TuneEditorUi {
     fn shown_map(&self) -> usize {
         self.map.min(self.channel.map_count() - 1)
     }
+}
+
+/// One line per map in the Detailed view that has cells standing apart from
+/// the cells beside them; empty if none has.
+fn detailed_spike_summary(session: &EditSession) -> String {
+    let mut out = String::new();
+    for (ch, map) in GRID_SLOTS {
+        let Some(cells) = &session.cells[ch.grid_index(map)] else {
+            continue;
+        };
+        let n = spike_cells(ch, cells).iter().filter(|&&s| s).count();
+        if n > 0 {
+            out.push_str(&format!("\n  {}: {} cell(s)", map_name(ch, map), n));
+        }
+    }
+    out
 }
 
 /// "Fuel Map 1", "Oil": a map as the editor names it.
@@ -1537,6 +1623,11 @@ fn shared_preview_text(adj: &SharedAdjustment, target_software: &str, replaces_v
             unit = unit_suffix(ch)
         ));
     }
+    if adj.has_cells() {
+        text.push_str(
+            "\n\nSome maps in this file were edited cell by cell. They open in the Detailed view.",
+        );
+    }
     text.push_str(
         "\n\nLoading puts these values in the editor for you to look over. Nothing is saved \
          until you save a tune.",
@@ -1551,6 +1642,329 @@ fn shared_preview_text(adj: &SharedAdjustment, target_software: &str, replaces_v
     text
 }
 
+/// "+3", "+2.4", "0": an adjustment in a cell of the Detailed grid. Cells
+/// brought over from the Simple view can hold in-between values.
+fn format_cell_adjustment(v: f32) -> String {
+    if v == 0.0 {
+        "0".into()
+    } else if (v - v.round()).abs() < 0.05 {
+        format!("{:+.0}", v)
+    } else {
+        format!("{:+.1}", v)
+    }
+}
+
+/// What a map holds in a cell: lambda to two places, ignition to one.
+fn format_map_value(ch: Channel, v: f32) -> String {
+    match ch {
+        Channel::Fuel => format!("{:.2}", v),
+        _ => format!("{:.1}", v),
+    }
+}
+
+/// Draw the Detailed grid of map `map` of `ch`: one cell per cell of the
+/// map, a block selection, and the buttons that act on it.
+fn draw_detailed_grid(ui: &mut egui::Ui, ed: &mut TuneEditorUi, ch: Channel, map: usize) {
+    let slot = ch.grid_index(map);
+    let def = channel_info(ch);
+    let dark = Color32::from_rgb(20, 20, 20);
+    let dim = Color32::from_rgb(90, 90, 90);
+    let orange = Color32::from_rgb(225, 120, 0);
+    let (Some(rpm), Some(load)) = (
+        ed.cell_rpm[ch.index()].clone(),
+        ed.cell_load[ch.index()].clone(),
+    ) else {
+        ui.label(RichText::new("This map's axes cannot be read.").color(dark));
+        return;
+    };
+    if ed.selection_slot != slot {
+        ed.selection = None;
+        ed.selection_slot = slot;
+    }
+    let Some(cells) = ed.session.cells[slot].clone() else {
+        return;
+    };
+    let (loads, rpms) = (cells.loads, cells.rpms);
+    if rpm.len() != rpms || load.len() != loads {
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Show:").color(dim).small());
+        ui.selectable_value(&mut ed.cell_show, CellShow::Adjustment, "Adjustment");
+        let unit = if ch == Channel::Fuel { "lambda" } else { "degrees" };
+        ui.selectable_value(&mut ed.cell_show, CellShow::Result, format!("Result ({unit})"))
+            .on_hover_text("What the map will hold once the adjustments are applied.");
+        ui.selectable_value(&mut ed.cell_show, CellShow::Stock, format!("Starting tune ({unit})"))
+            .on_hover_text("What the map holds in the starting tune.");
+    });
+
+    // What the cells show. The colour always follows the adjustment.
+    let shown: Option<CellGrid> = match ed.cell_show {
+        CellShow::Adjustment => None,
+        CellShow::Stock => cell_map_values(&ed.session.base, ed.session.software, ch, map),
+        CellShow::Result => {
+            let mut image = ed.session.base.clone();
+            let _ = apply_cells(&mut image, ch, map, &cells);
+            cell_map_values(&image, ed.session.software, ch, map)
+        }
+    };
+    let spikes = spike_cells(ch, &cells);
+    let rect_sel = ed.selected_rect(slot);
+
+    let (cw, chh, label_w) = (40.0_f32, 18.0_f32, 58.0_f32);
+    let font = egui::FontId::proportional(11.0);
+    let small = egui::FontId::proportional(10.0);
+    let total = Vec2::new(label_w + cw * rpms as f32, chh * (loads + 1) as f32);
+    let screen = ui.ctx().screen_rect();
+    let shift = ui.input(|i| i.modifiers.shift);
+    let pointer = ui.ctx().pointer_latest_pos();
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    // The window widens to show as much of the grid as the screen allows;
+    // what does not fit scrolls.
+    ui.set_min_width((total.x + 16.0).min(screen.width() - 70.0).max(300.0));
+    egui::ScrollArea::both()
+        .id_salt("tune_editor_cells")
+        .drag_to_scroll(false)
+        .max_width((screen.width() - 70.0).max(300.0))
+        .max_height((screen.height() - 410.0).max(105.0))
+        .show(ui, |ui| {
+            let (area, _) = ui.allocate_exact_size(total, egui::Sense::hover());
+            let painter = ui.painter_at(area);
+            painter.text(
+                area.min + Vec2::new(4.0, chh / 2.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{} \\ RPM", def.load_unit),
+                small.clone(),
+                dim,
+            );
+            for (c, v) in rpm.iter().enumerate() {
+                painter.text(
+                    area.min + Vec2::new(label_w + cw * (c as f32 + 0.5), chh / 2.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{:.0}", v),
+                    small.clone(),
+                    dim,
+                );
+            }
+            for (l, lv) in load.iter().enumerate() {
+                let y = area.min.y + chh * (l + 1) as f32;
+                // Throttle angles below 10 degrees have halves in them.
+                let text = if *lv < 10.0 && lv.fract() != 0.0 {
+                    format!("{:.1}", lv)
+                } else {
+                    format!("{:.0}", lv)
+                };
+                painter.text(
+                    egui::pos2(area.min.x + label_w - 6.0, y + chh / 2.0),
+                    egui::Align2::RIGHT_CENTER,
+                    text,
+                    small.clone(),
+                    dim,
+                );
+                for c in 0..rpms {
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(area.min.x + label_w + cw * c as f32, y),
+                        Vec2::new(cw, chh),
+                    );
+                    let resp = ui.interact(
+                        cell,
+                        ui.id().with(("cell", slot, l, c)),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if resp.clicked() || resp.drag_started() {
+                        ed.selection = match ed.selection {
+                            Some((a, _)) if shift => Some((a, (l, c))),
+                            _ => Some(((l, c), (l, c))),
+                        };
+                        ed.selecting = resp.drag_started();
+                    } else if ed.selecting && primary_down && pointer.is_some_and(|p| cell.contains(p)) {
+                        if let Some((a, _)) = ed.selection {
+                            ed.selection = Some((a, (l, c)));
+                        }
+                    }
+                    let v = cells.get(l, c);
+                    // Blue adds (fuel, advance), red takes away; stronger the
+                    // further from zero.
+                    let fill = if v > 0.0 {
+                        let k = (v / def.max_adj).clamp(0.0, 1.0);
+                        Color32::from_rgb(
+                            (235.0 - 110.0 * k) as u8,
+                            (240.0 - 70.0 * k) as u8,
+                            255,
+                        )
+                    } else if v < 0.0 {
+                        let k = (v / def.min_adj).clamp(0.0, 1.0);
+                        Color32::from_rgb(
+                            255,
+                            (236.0 - 100.0 * k) as u8,
+                            (232.0 - 100.0 * k) as u8,
+                        )
+                    } else {
+                        Color32::from_rgb(246, 246, 246)
+                    };
+                    let inner = cell.shrink(0.5);
+                    painter.rect_filled(inner, Rounding::same(2.0), fill);
+                    if spikes[l * rpms + c] {
+                        painter.rect_stroke(inner, Rounding::same(2.0), Stroke::new(1.5_f32, orange));
+                    }
+                    if rect_sel.is_some_and(|r| r.contains(l, c)) {
+                        painter.rect_stroke(inner, Rounding::same(2.0), Stroke::new(2.0_f32, dark));
+                    }
+                    let text = match &shown {
+                        Some(g) => format_map_value(ch, g.get(l, c)),
+                        None => format_cell_adjustment(v),
+                    };
+                    let colour = if v == 0.0 && shown.is_none() { dim } else { dark };
+                    painter.text(cell.center(), egui::Align2::CENTER_CENTER, text, font.clone(), colour);
+                }
+            }
+        });
+    if !primary_down {
+        ed.selecting = false;
+    }
+
+    // What is selected, and what can be done to it.
+    let rect_sel = ed.selected_rect(slot);
+    let mut op: Option<(CellRect, CellOp)> = None;
+    ui.add_space(4.0);
+    let sel_text = match rect_sel {
+        Some(r) => {
+            let n = (r.load1 - r.load0 + 1) * (r.rpm1 - r.rpm0 + 1);
+            if n == 1 {
+                format!(
+                    "Selected: {:.0} RPM at {:.0} {}: {}{}.",
+                    rpm[r.rpm0],
+                    load[r.load0],
+                    def.load_unit,
+                    format_cell_adjustment(cells.get(r.load0, r.rpm0)),
+                    unit_suffix(ch)
+                )
+            } else {
+                format!(
+                    "Selected: {} cells, {:.0} to {:.0} RPM, {:.0} to {:.0} {}.",
+                    n, rpm[r.rpm0], rpm[r.rpm1], load[r.load0], load[r.load1], def.load_unit
+                )
+            }
+        }
+        None => "Click a cell, or drag across a block of cells, to select it.".to_string(),
+    };
+    ui.label(RichText::new(sel_text).color(dark).small());
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(rect_sel.is_some(), |ui| {
+            let Some(r) = rect_sel.or(Some(CellRect::between((0, 0), (0, 0)))) else {
+                return;
+            };
+            for d in [-def.step_large, -def.step_small, def.step_small, def.step_large] {
+                if ui.button(format!("{:+.0}", d)).clicked() {
+                    op = Some((r, CellOp::Add(d)));
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Set to").color(dim).small());
+            ui.add(
+                egui::DragValue::new(&mut ed.set_value)
+                    .speed(0.2)
+                    .range(def.min_adj..=def.max_adj)
+                    .fixed_decimals(0)
+                    .suffix(unit_suffix(ch)),
+            );
+            if ui.button("Set").clicked() {
+                op = Some((r, CellOp::Set(ed.set_value)));
+            }
+            ui.add_space(8.0);
+            if ui
+                .button("Smooth")
+                .on_hover_text("Move each selected cell halfway towards the cells beside it.")
+                .clicked()
+            {
+                op = Some((r, CellOp::Smooth));
+            }
+            if ui
+                .button("Blend")
+                .on_hover_text("Fill the block evenly between the values in its four corners.")
+                .clicked()
+            {
+                op = Some((r, CellOp::Blend));
+            }
+        });
+        if ui.button("Select all").clicked() {
+            ed.selection = Some(((0, 0), (loads - 1, rpms - 1)));
+        }
+    });
+
+    // The + and - keys change the selection by one step; the arrow keys move
+    // it (with Shift, stretch it). Not while a number is being typed.
+    if let Some(r) = rect_sel {
+        if ui.ctx().memory(|m| m.focused().is_none()) {
+            let (plus, minus, up, down, left, right) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                )
+            });
+            if plus {
+                op = Some((r, CellOp::Add(def.step_small)));
+            } else if minus {
+                op = Some((r, CellOp::Add(-def.step_small)));
+            }
+            if let Some((a, b)) = ed.selection {
+                let mut to = b;
+                if up && to.0 > 0 {
+                    to.0 -= 1;
+                }
+                if down && to.0 + 1 < loads {
+                    to.0 += 1;
+                }
+                if left && to.1 > 0 {
+                    to.1 -= 1;
+                }
+                if right && to.1 + 1 < rpms {
+                    to.1 += 1;
+                }
+                if to != b {
+                    ed.selection = Some((if shift { a } else { to }, to));
+                }
+            }
+        }
+    }
+    if let (Some((r, op)), Some(grid)) = (op, ed.session.cells[slot].as_mut()) {
+        edit_cells(grid, ch, &rpm, r, op);
+    }
+
+    // Cells far from the cell beside them are marked, not refused.
+    let n = spikes.iter().filter(|&&s| s).count();
+    if n > 0 {
+        ui.label(
+            RichText::new(format!(
+                "{} cell(s), outlined in orange, differ from a cell beside them by more than {:.0}{}.",
+                n,
+                spike_threshold(ch),
+                unit_suffix(ch)
+            ))
+            .color(orange)
+            .small(),
+        );
+    }
+    if ch == Channel::Ignition {
+        if let Some(r) = rect_sel {
+            ui.label(
+                RichText::new(format!(
+                    "Advance limit at {:.0} RPM: {}\u{00B0}.",
+                    rpm[r.rpm1],
+                    format_cell_adjustment(max_adjustment_at(ch, rpm[r.rpm1]))
+                ))
+                .color(dim)
+                .small(),
+            );
+        }
+    }
+}
+
 /// Draw the tune editor window for `ed` and apply edits to its grids.
 fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction {
     let mut open = true;
@@ -1561,6 +1975,8 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
     let mut copy_to_other = false;
     let mut load_shared_clicked = false;
     let mut share_clicked = false;
+    let mut to_detailed = false;
+    let mut to_simple = false;
     egui::Window::new("Tune Editor")
         .collapsible(false)
         .resizable(false)
@@ -1628,7 +2044,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 ui.horizontal(|ui| {
                     for m in 0..ch.map_count() {
                         // A dot marks a map that has adjustments entered.
-                        let edited = ed.session.grids[ch.grid_index(m)].any_nonzero();
+                        let edited = ed.session.map_has_values(ch, m);
                         let label = format!("Map {}{}", m + 1, if edited { " \u{2022}" } else { "" });
                         if ui.selectable_label(map == m, label).clicked() {
                             ed.map = m;
@@ -1644,16 +2060,49 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     );
                 });
             }
+            // Fuel and Ignition can be entered on the coarse grid (Simple) or
+            // cell by cell (Detailed). Oil's grid is already its map.
+            let detailed = ed.session.is_detailed(ch, ed.shown_map());
+            if !ch.rows_on_map() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(!detailed, "Simple")
+                        .on_hover_text("A coarse grid, blended across the map.")
+                        .clicked()
+                        && detailed
+                    {
+                        to_simple = true;
+                    }
+                    if ui
+                        .selectable_label(detailed, "Detailed")
+                        .on_hover_text(
+                            "Every cell of the map. It starts with what the Simple grid gives \
+                             each cell.",
+                        )
+                        .clicked()
+                        && !detailed
+                    {
+                        to_detailed = true;
+                    }
+                    if detailed {
+                        ui.label(
+                            RichText::new(
+                                "Every cell of this map. Going back to Simple discards cell edits.",
+                            )
+                            .color(dim)
+                            .small(),
+                        );
+                    }
+                });
+            }
             ui.add_space(6.0);
 
             let map = ed.shown_map();
             let def = channel_info(ch);
             let decimals = 0;
-            let rows = ed.row_values[ch.index()].as_deref();
-            let cols = ed.col_values[ch.index()].as_deref();
             // Eight oil columns fit the window with slightly narrower cells.
             let cell_width = if ch.rpm_cols() > 6 { 66.0 } else { 84.0 };
-            let grid = &mut ed.session.grids[ch.grid_index(map)];
             // Say plainly which way is which before the grid.
             let load_as = match ch {
                 Channel::Fuel => "throttle angle",
@@ -1666,6 +2115,12 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 .color(dark),
             );
             ui.add_space(4.0);
+            if detailed {
+                draw_detailed_grid(ui, ed, ch, map);
+            } else {
+            let rows = ed.row_values[ch.index()].as_deref();
+            let cols = ed.col_values[ch.index()].as_deref();
+            let grid = &mut ed.session.grids[ch.grid_index(map)];
             egui::Grid::new("tune_editor_grid")
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
@@ -1725,6 +2180,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                         ui.end_row();
                     }
                 });
+            }
 
             ui.add_space(8.0);
             // One short line per tab. Which map is changed is already said
@@ -1755,11 +2211,13 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 )
             };
             ui.label(RichText::new(limits).color(dim).small());
-            ui.label(
-                RichText::new("Drag a cell, or click it and type.")
-                    .color(dim)
-                    .small(),
-            );
+            if !detailed {
+                ui.label(
+                    RichText::new("Drag a cell, or click it and type.")
+                        .color(dim)
+                        .small(),
+                );
+            }
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Less fuel, less oil or more ignition advance can damage the engine.")
@@ -1817,14 +2275,51 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             });
         });
 
+    let (ch, map) = (ed.channel, ed.shown_map());
+    let slot = ch.grid_index(map);
     if zero_all {
+        // Everything back to nothing entered, in the Simple view.
         ed.session.grids = Default::default();
+        ed.session.cells = Default::default();
+        ed.selection = None;
     } else if zero_map {
-        ed.session.grids[ed.channel.grid_index(ed.shown_map())] = Default::default();
-    } else if copy_to_other && ed.channel.map_count() > 1 {
-        let from = ed.shown_map();
-        ed.session.grids[ed.channel.grid_index(1 - from)] =
-            ed.session.grids[ed.channel.grid_index(from)];
+        ed.session.grids[slot] = Default::default();
+        // A map in the Detailed view stays there, with every cell at zero.
+        if let Some(cells) = &mut ed.session.cells[slot] {
+            cells.v.fill(0.0);
+        }
+    } else if copy_to_other && ch.map_count() > 1 {
+        let other = ch.grid_index(1 - map);
+        ed.session.grids[other] = ed.session.grids[slot];
+        ed.session.cells[other] = ed.session.cells[slot].clone();
+    } else if to_detailed {
+        // Whole numbers first, as when saving, so the cells start from what
+        // the Simple grid shows.
+        for row in ed.session.grids[slot].adj.iter_mut() {
+            for (col, v) in row.iter_mut().enumerate() {
+                *v = snap_cell(ch, col, *v);
+            }
+        }
+        let _ = ed.session.make_detailed(ch, map);
+        ed.selection = None;
+    } else if to_simple {
+        // Nothing is lost if no cell was changed; otherwise ask first.
+        let go = ed.cells_match_simple(ch, map)
+            || rfd::MessageDialog::new()
+                .set_title("Tune Editor")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!(
+                    "Going back to the Simple view discards the cell-by-cell values of {} and \
+                     brings back the Simple grid it had before.\n\nGo back to Simple?",
+                    map_name(ch, map)
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+        if go {
+            ed.session.reset_to_simple(ch, map);
+            ed.selection = None;
+        }
     }
     if save_clicked {
         EditorAction::Save
@@ -2715,6 +3210,28 @@ impl OpenM3cApp {
                 }
             }
         }
+        // Cells far from the cell beside them are pointed out before saving.
+        let spiky = detailed_spike_summary(&ed.session);
+        if !spiky.is_empty() {
+            let go_on = rfd::MessageDialog::new()
+                .set_title("Tune Editor")
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!(
+                    "Some cells are far from the cell beside them (more than {:.0} % of fuel or \
+                     {:.0}\u{00B0} of ignition):\n{}\n\nThey are outlined in orange in the \
+                     Detailed view. A single cell that stands apart is usually a slip.\n\nSave \
+                     the tune anyway?",
+                    spike_threshold(Channel::Fuel),
+                    spike_threshold(Channel::Ignition),
+                    spiky
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if go_on != rfd::MessageDialogResult::Yes {
+                self.tune_editor = Some(ed);
+                return;
+            }
+        }
         let built = match ed.session.build() {
             Ok(b) => b,
             Err(e) => {
@@ -2928,7 +3445,9 @@ impl OpenM3cApp {
             }
         };
         let target = m3c_core::maps::extract_bin_cal_id(&ed.session.base);
-        let replaces = ed.session.grids.iter().any(|g| g.any_nonzero());
+        let replaces = GRID_SLOTS
+            .iter()
+            .any(|&(ch, map)| ed.session.map_has_values(ch, map));
         let go_on = rfd::MessageDialog::new()
             .set_title("Load shared adjustment")
             .set_level(rfd::MessageLevel::Warning)
@@ -4216,6 +4735,82 @@ mod tests {
         assert_eq!(editor_refusal_text(&io), "I/O error: disk gone");
     }
 
+    /// The Detailed view draws without a display in each of its modes, with
+    /// a block selected and a cell standing apart, and changes nothing.
+    #[test]
+    fn detailed_view_draws_headless() {
+        let session = EditSession {
+            opened_path: PathBuf::from("ORIG_BIKE.bin"),
+            base_path: PathBuf::from("ORIG_BIKE.bin"),
+            base: vec![0u8; M3C_FLASH_SIZE],
+            software: m3c_core::maps::EcuSoftware::Sw2021Plus,
+            readjusting: false,
+            stock_maps: true,
+            grids: Default::default(),
+            cells: Default::default(),
+        };
+        let mut ed = TuneEditorUi::new(session);
+        assert!(!ed.has_unsaved_changes());
+        let slot = Channel::Ignition.grid_index(1);
+        let mut cells = CellGrid::zero(20, 30);
+        cells.set(3, 4, -9.0);
+        cells.set(10, 10, 2.5);
+        ed.session.cells[slot] = Some(cells.clone());
+        ed.cell_rpm[Channel::Ignition.index()] = Some((0..30).map(|i| 1000.0 + 345.0 * i as f32).collect());
+        ed.cell_load[Channel::Ignition.index()] = Some((0..20).map(|i| 19.0 * i as f32).collect());
+        ed.channel = Channel::Ignition;
+        ed.map = 1;
+        ed.selection = Some(((2, 3), (4, 6)));
+        ed.selection_slot = slot;
+        // A map with cell values counts as changed, and as having values.
+        assert!(ed.has_unsaved_changes());
+        assert!(ed.session.map_has_values(Channel::Ignition, 1));
+        assert!(!ed.session.map_has_values(Channel::Ignition, 0));
+        assert_eq!(
+            ed.selected_rect(slot),
+            Some(CellRect { load0: 2, rpm0: 3, load1: 4, rpm1: 6 })
+        );
+        assert_eq!(ed.selected_rect(0), None);
+        let ctx = egui::Context::default();
+        for show in [CellShow::Adjustment, CellShow::Result, CellShow::Stock] {
+            ed.cell_show = show;
+            let mut action = EditorAction::Close;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                action = draw_tune_editor(ctx, &mut ed);
+            });
+            assert_eq!(action, EditorAction::None, "{show:?}");
+            assert!(!out.shapes.is_empty());
+        }
+        assert_eq!(ed.session.cells[slot].as_ref(), Some(&cells));
+        // The window with the largest grid (ignition, 30 by 20) fits the
+        // program's default and smallest window sizes: the grid scrolls.
+        for (w, h) in [(800.0, 610.0), (740.0, 520.0), (1600.0, 1000.0)] {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let _ = ctx.run(input(), |ctx| {
+                    draw_tune_editor(ctx, &mut ed);
+                });
+            }
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Tune Editor")))
+                .expect("the editor window");
+            println!("screen {w}x{h}: editor window {}x{}", rect.width(), rect.height());
+            assert!(rect.width() <= w && rect.height() <= h, "{rect:?} in {w}x{h}");
+            // On a wide screen all thirty columns are on show.
+            assert!(w < 1500.0 || rect.width() > 1258.0);
+        }
+        assert!(detailed_spike_summary(&ed.session).contains("Ignition Map 2: 5 cell(s)"));
+        assert_eq!(format_cell_adjustment(0.0), "0");
+        assert_eq!(format_cell_adjustment(3.0), "+3");
+        assert_eq!(format_cell_adjustment(-2.4), "-2.4");
+        assert_eq!(format_map_value(Channel::Fuel, 0.8711), "0.87");
+        assert_eq!(format_map_value(Channel::Ignition, 16.875), "16.9");
+    }
+
     /// The editor window lays out and draws without a display, for every
     /// channel, whether or not the starting tune's axes can be shown.
     #[test]
@@ -4228,6 +4823,7 @@ mod tests {
             readjusting: true,
             stock_maps: false,
             grids: Default::default(),
+            cells: Default::default(),
         };
         let mut ed = TuneEditorUi::new(session);
         ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
@@ -4275,6 +4871,7 @@ mod tests {
             notes: "More oil up top.".into(),
             app: "OpenM3C".into(),
             grids,
+            cells: Default::default(),
         };
         let same = shared_preview_text(&adj, "KM557EU2125103", false);
         assert!(same.contains("Name: Woods map"));
@@ -4322,6 +4919,7 @@ mod tests {
             readjusting: true,
             stock_maps: true,
             grids,
+            cells: Default::default(),
         };
         let mut ed = TuneEditorUi::new(session);
         assert!(!ed.has_unsaved_changes()); // as opened, with its earlier values

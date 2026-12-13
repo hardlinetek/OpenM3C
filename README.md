@@ -91,6 +91,17 @@ and engine damage can result. The editor compares the file's fuel, ignition and
 oil maps with the factory ones for its software number, warns if they differ,
 and asks before opening it.
 
+**Simple and Detailed.** Fuel and Ignition can be entered on the coarse grid
+(*Simple*) or cell by cell (*Detailed*: every cell of the map, on its own
+engine speeds and loads). A map taken to Detailed starts with exactly what
+its Simple grid gave each cell, so nothing changes until a cell is edited.
+Select one cell or drag across a block, then add, subtract, set, *Smooth* or
+*Blend*; the cells can show the adjustment, the resulting map value or the
+starting tune's. The limits are the same and are held for every cell. A cell
+more than 5 % of fuel or 4 degrees of ignition from the cell beside it is
+outlined in orange and the editor asks before saving it. Going back to Simple
+discards that map's cell edits.
+
 **Shared adjustments.** *Share...* in the editor saves its values as a small
 `.m3cadj` file that someone else can *Load...* onto their own read. It holds
 the values, a name and notes, the software number and a fingerprint of the
