@@ -2,7 +2,10 @@
 
 ## 0.5.5
 
-The Oil grid is the oil map itself. Nothing in the read, write or Identify path changed.
+The Oil grid is the oil map itself, and no empty console window. Nothing in the read, write or Identify path changed.
+
+### Main window
+- **No black console window behind OpenM3C.** Starting the program also opened an empty terminal window, because it was built as a console program. It is now built as a windowed program. Nothing was ever printed there: the log is in the window and in the logs folder.
 
 ### Tune Editor
 - **Oil has eight RPM columns, the oil map's own** (1792, 3008, 4544, 4992, 5504, 7488, 9024 and 9984 RPM on the verified software), as well as its six load rows. Each cell of the Oil grid is now one cell of the oil map, so a value lands on it in full and nowhere else. 0.5.4 put the rows on the map but kept six columns at fixed engine speeds: in a test, +90 % entered at 7000 RPM reached the map as +68 % at 7488 and +23 % at 5504.
