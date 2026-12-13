@@ -7,7 +7,7 @@
 //! real dumps of every calibration id on the verified list:
 //!
 //! * **Fuel** - Lambda Setpoint `0x8410` / `0x8578`, 18 RPM x 20 throttle, U8,
-//!   one per map switch. `lambda = raw * 0.00390625 + 0.5`. Fuel delivered goes
+//!   one per map switch (Map 1, Map 2). `lambda = raw * 0.00390625 + 0.5`. Fuel delivered goes
 //!   as 1 / lambda, so "+5 % fuel" divides lambda by 1.05. The airflow maps
 //!   (`0x9000`, `0x8A76`) are deliberately left alone: they model air mass,
 //!   which is also the load axis of the ignition and oil maps.
@@ -19,6 +19,9 @@
 //!
 //! Each map's own RPM and load axes are read from the image, so a grid column
 //! labelled 7k lands on the map cells at 7000 RPM.
+//!
+//! Fuel and Ignition have one map per map-switch position. Each is adjusted on
+//! its own, with its own grid: an adjustment to Map 1 never touches Map 2.
 //!
 //! Only software that has been verified is edited: see [`check_editable`].
 //!
@@ -78,7 +81,40 @@ impl Channel {
             Channel::Oil => 2,
         }
     }
+
+    /// How many maps the channel has: Fuel and Ignition have one per map
+    /// switch position (Map 1 and Map 2); Oil has one.
+    pub fn map_count(self) -> usize {
+        match self {
+            Channel::Fuel | Channel::Ignition => 2,
+            Channel::Oil => 1,
+        }
+    }
+
+    /// Where the grid for map `map` (0 = Map 1) of this channel sits among
+    /// the editor's [`GRID_COUNT`] grids.
+    pub fn grid_index(self, map: usize) -> usize {
+        let map = map.min(self.map_count() - 1);
+        match self {
+            Channel::Fuel => map,
+            Channel::Ignition => 2 + map,
+            Channel::Oil => 4,
+        }
+    }
 }
+
+/// The editor keeps one grid per map it can change. Each map is adjusted on
+/// its own: an adjustment to Map 1 never touches Map 2.
+pub const GRID_COUNT: usize = 5;
+
+/// Every grid, as (channel, map), in [`Channel::grid_index`] order.
+pub const GRID_SLOTS: [(Channel, usize); GRID_COUNT] = [
+    (Channel::Fuel, 0),
+    (Channel::Fuel, 1),
+    (Channel::Ignition, 0),
+    (Channel::Ignition, 1),
+    (Channel::Oil, 0),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdjustMode {
@@ -662,13 +698,25 @@ fn apply_table(
     }
 }
 
-/// Apply `ov` to every table of `ch`, in place, using the definitions for the
-/// software the image identifies as. Refuses any image that does not pass
-/// [`check_editable`], without changing it. The caller must repair the
-/// checksums afterwards.
-pub fn apply_overlay(image: &mut [u8], ch: Channel, ov: &Overlay) -> Result<ApplyStats> {
+/// Apply `ov` to one map of `ch` (`map` 0 is Map 1, 1 is Map 2), in place,
+/// using the definitions for the software the image identifies as. No other
+/// map is touched. Refuses any image that does not pass [`check_editable`],
+/// without changing it. The caller must repair the checksums afterwards.
+pub fn apply_overlay(
+    image: &mut [u8],
+    ch: Channel,
+    map: usize,
+    ov: &Overlay,
+) -> Result<ApplyStats> {
     let software = check_editable(image)?;
     let def = channel_def(software, ch);
+    let Some(table) = def.tables.get(map) else {
+        return Err(M3cError::NotEditable(format!(
+            "{} has no Map {}",
+            def.name,
+            map + 1
+        )));
+    };
     let mut stats = ApplyStats {
         software,
         changed: 0,
@@ -676,9 +724,7 @@ pub fn apply_overlay(image: &mut [u8], ch: Channel, ov: &Overlay) -> Result<Appl
         min_applied: 0.0,
         max_applied: 0.0,
     };
-    for t in def.tables {
-        apply_table(image, def, t, ov, &mut stats);
-    }
+    apply_table(image, def, table, ov, &mut stats);
     Ok(stats)
 }
 
@@ -703,7 +749,13 @@ pub fn image_fingerprint(data: &[u8]) -> u32 {
 ///
 /// The JSON form is the one the TouchM3C handheld writes, so a tune edited on
 /// either can be adjusted on the other.
+///
+/// Version 2 of the record holds one grid per map (`fuel1`, `fuel2`, `ign1`,
+/// `ign2`, `oil`). The first version had one grid per channel (`fuel`, `ign`,
+/// `oil`) that was applied to both maps; it is still read, as the same grid on
+/// both, so a tune saved that way opens showing what was really done to it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawEditRecord", into = "RawEditRecord")]
 pub struct EditRecord {
     /// The starting tune, as `/tunes/<file name>` (the handheld's card path).
     /// Only the file name matters here: it is looked for beside the edited tune.
@@ -712,21 +764,95 @@ pub struct EditRecord {
     pub base_fp: u32,
     /// [`image_fingerprint`] of the edited tune as saved.
     pub result_fp: u32,
-    pub fuel: Overlay,
-    pub ign: Overlay,
-    pub oil: Overlay,
+    /// One grid per map, indexed by [`Channel::grid_index`].
+    pub grids: [Overlay; GRID_COUNT],
+}
+
+/// The record as it is written to the `.adj` file.
+#[derive(Serialize, Deserialize)]
+struct RawEditRecord {
+    base: String,
+    base_fp: u32,
+    result_fp: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    v: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel1: Option<Overlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel2: Option<Overlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign1: Option<Overlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign2: Option<Overlay>,
+    // Version 1 only: one grid applied to both maps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fuel: Option<Overlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ign: Option<Overlay>,
+    oil: Overlay,
+}
+
+impl From<EditRecord> for RawEditRecord {
+    fn from(r: EditRecord) -> Self {
+        RawEditRecord {
+            base: r.base,
+            base_fp: r.base_fp,
+            result_fp: r.result_fp,
+            v: Some(EditRecord::VERSION),
+            fuel1: Some(r.grids[0]),
+            fuel2: Some(r.grids[1]),
+            ign1: Some(r.grids[2]),
+            ign2: Some(r.grids[3]),
+            fuel: None,
+            ign: None,
+            oil: r.grids[4],
+        }
+    }
+}
+
+impl TryFrom<RawEditRecord> for EditRecord {
+    type Error = String;
+
+    fn try_from(r: RawEditRecord) -> std::result::Result<Self, String> {
+        let grids = match r.v {
+            // Version 1: the one grid went into both maps.
+            None | Some(1) => {
+                let (Some(fuel), Some(ign)) = (r.fuel, r.ign) else {
+                    return Err("the record has no fuel or ignition grid".into());
+                };
+                [fuel, fuel, ign, ign, r.oil]
+            }
+            Some(EditRecord::VERSION) => {
+                let (Some(f1), Some(f2), Some(i1), Some(i2)) = (r.fuel1, r.fuel2, r.ign1, r.ign2)
+                else {
+                    return Err("the record is missing a map's grid".into());
+                };
+                [f1, f2, i1, i2, r.oil]
+            }
+            Some(v) => {
+                return Err(format!(
+                    "the record is version {v}, which this version of the editor does not know"
+                ))
+            }
+        };
+        Ok(EditRecord {
+            base: r.base,
+            base_fp: r.base_fp,
+            result_fp: r.result_fp,
+            grids,
+        })
+    }
 }
 
 impl EditRecord {
     /// The handheld keeps tunes in this folder of its card.
     pub const CARD_TUNES_DIR: &'static str = "/tunes/";
+    /// The record version this editor writes.
+    pub const VERSION: u32 = 2;
 
-    pub fn grid(&self, ch: Channel) -> &Overlay {
-        match ch {
-            Channel::Fuel => &self.fuel,
-            Channel::Ignition => &self.ign,
-            Channel::Oil => &self.oil,
-        }
+    /// The grid for one map of a channel (`map` 0 is Map 1).
+    pub fn grid(&self, ch: Channel, map: usize) -> &Overlay {
+        &self.grids[ch.grid_index(map)]
     }
 
     /// The file name of the starting tune, without any folder.
@@ -736,13 +862,8 @@ impl EditRecord {
 
     /// A record can be edited by hand: never trust its values past the limits.
     pub fn clamp_to_limits(&mut self) {
-        for ch in Channel::ALL {
-            let grid = match ch {
-                Channel::Fuel => &mut self.fuel,
-                Channel::Ignition => &mut self.ign,
-                Channel::Oil => &mut self.oil,
-            };
-            for v in grid.adj.iter_mut().flatten() {
+        for (ch, map) in GRID_SLOTS {
+            for v in self.grids[ch.grid_index(map)].adj.iter_mut().flatten() {
                 *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
             }
         }
@@ -874,16 +995,17 @@ mod tests {
         fill_table(&mut buf, &fuel.tables[1], 128);
         buf[0x9000..0x9000 + 1800].fill(0x5A); // airflow maps: must stay as they are
         buf[0x8A76..0x8A76 + 1200].fill(0x5A);
-        let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(20.0)).unwrap();
-        assert_eq!(st.changed, 720);
+        let st = apply_overlay(&mut buf, Channel::Fuel, 0, &uniform(20.0)).unwrap();
+        assert_eq!(st.changed, 360);
         // +20 % fuel: lambda 1.000 / 1.2 = 0.833 -> raw 85 (0.832), i.e. +20.2 % actual.
         assert_eq!(buf[0x8410], 85);
-        assert_eq!(buf[0x8578], 85);
         assert!((st.min_applied - 20.0).abs() < 0.3 && (st.max_applied - 20.0).abs() < 0.3);
+        // Map 2 is a separate map and is left exactly as it was.
+        assert!(buf[0x8578..0x8578 + 360].iter().all(|&b| b == 128));
         assert!(buf[0x9000..0x9000 + 1800].iter().all(|&b| b == 0x5A));
         assert!(buf[0x8A76..0x8A76 + 1200].iter().all(|&b| b == 0x5A));
 
-        let none = apply_overlay(&mut buf, Channel::Fuel, &Overlay::default()).unwrap();
+        let none = apply_overlay(&mut buf, Channel::Fuel, 0, &Overlay::default()).unwrap();
         assert_eq!(none.changed, 0);
     }
 
@@ -906,14 +1028,14 @@ mod tests {
         let mut buf = std_buf();
         fill_table(&mut buf, &fuel.tables[0], 128);
         fill_table(&mut buf, &fuel.tables[1], 128);
-        let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(-100.0)).unwrap();
+        let st = apply_overlay(&mut buf, Channel::Fuel, 0, &uniform(-100.0)).unwrap();
         assert_eq!(buf[0x8410], 156); // lambda 1.000 / 0.9 = 1.111 -> raw 156
         assert!((st.min_applied + 10.0).abs() < 0.3);
         assert_eq!(st.limited, 0);
     }
 
     /// Ignition is stored as raw * 0.46875 - 30 degrees, so it is moved in
-    /// degrees (whole raw steps), identically in both map-switch tables.
+    /// degrees (whole raw steps), in the one map that was asked for.
     #[test]
     fn ignition_is_adjusted_in_degrees() {
         let ign = channel_info(Channel::Ignition);
@@ -921,15 +1043,20 @@ mod tests {
         let mut buf = std_buf();
         fill_table(&mut buf, &ign.tables[0], 100); // 16.875 deg
         fill_table(&mut buf, &ign.tables[1], 40); // -11.25 deg: a percentage would move this the wrong amount
-        let st = apply_overlay(&mut buf, Channel::Ignition, &uniform(-2.0 * 0.46875)).unwrap();
-        assert_eq!(st.changed, 1200);
+        let st = apply_overlay(&mut buf, Channel::Ignition, 0, &uniform(-2.0 * 0.46875)).unwrap();
+        assert_eq!(st.changed, 600);
         assert_eq!(buf[0x7AA5], 98);
-        assert_eq!(buf[0x7CFD], 38);
+        assert_eq!(buf[0x7CFD], 40); // Map 2: untouched
         assert_eq!(st.min_applied, -0.9375);
         assert_eq!(st.max_applied, -0.9375);
+        // The same adjustment asked of Map 2 moves Map 2 by the same two steps.
+        let st2 = apply_overlay(&mut buf, Channel::Ignition, 1, &uniform(-2.0 * 0.46875)).unwrap();
+        assert_eq!(st2.changed, 600);
+        assert_eq!(buf[0x7CFD], 38);
+        assert_eq!(buf[0x7AA5], 98);
 
         // One step is the smallest change, and it does change the map.
-        apply_overlay(&mut buf, Channel::Ignition, &uniform(ign.step_small)).unwrap();
+        apply_overlay(&mut buf, Channel::Ignition, 0, &uniform(ign.step_small)).unwrap();
         assert_eq!(buf[0x7AA5], 99);
     }
 
@@ -943,7 +1070,7 @@ mod tests {
         fill_table(&mut buf, &fuel.tables[1], 128);
         let mut ov = Overlay::default();
         ov.adj[4][3] = 10.0; // full throttle / 7k
-        let st = apply_overlay(&mut buf, Channel::Fuel, &ov).unwrap();
+        let st = apply_overlay(&mut buf, Channel::Fuel, 0, &ov).unwrap();
         // In the Lambda Setpoint RPM axis, 7000 RPM is row 9, 9000 is row 13, 5000 is row 5.
         let cell = |t: &TableDef, rpm_idx: usize, tps_idx: usize| {
             buf[t.data_offset + rpm_idx * t.cols + tps_idx]
@@ -952,7 +1079,7 @@ mod tests {
         assert_eq!(cell(&fuel.tables[0], 10, 19), 110); // 7500 RPM: three quarters of it
         assert_eq!(cell(&fuel.tables[0], 13, 19), 128); // 9000 RPM: the next column, untouched
         assert_eq!(cell(&fuel.tables[0], 5, 19), 128); // 5000 RPM: untouched
-        assert_eq!(cell(&fuel.tables[1], 9, 19), 105); // same in the map-switch 2 table
+        assert_eq!(cell(&fuel.tables[1], 9, 19), 128); // Map 2: untouched
         assert!((st.max_applied - 10.0).abs() < 0.5);
         assert!((rpm_to_grid(7000.0) - 0.6).abs() < 1e-4);
 
@@ -982,15 +1109,15 @@ mod tests {
         let fuel_pct = |b: &[u8]| ((1.0 / (b[0x8410] as f64 * 0.003_906_25 + 0.5)) - 1.0) * 100.0;
 
         let mut edit1 = start.clone();
-        apply_overlay(&mut edit1, Channel::Fuel, &uniform(5.0)).unwrap();
+        apply_overlay(&mut edit1, Channel::Fuel, 0, &uniform(5.0)).unwrap();
         // The rider wants +7 instead: the remembered grid goes from 5 to 7 and
         // is applied to the starting tune again.
         let mut edit2 = start.clone();
-        apply_overlay(&mut edit2, Channel::Fuel, &uniform(7.0)).unwrap();
+        apply_overlay(&mut edit2, Channel::Fuel, 0, &uniform(7.0)).unwrap();
         assert!((fuel_pct(&edit2) - 7.0).abs() < 0.4);
         // Applying +7 to the already-edited tune instead would have stacked to about +12.
         let mut stacked = edit1.clone();
-        apply_overlay(&mut stacked, Channel::Fuel, &uniform(7.0)).unwrap();
+        apply_overlay(&mut stacked, Channel::Fuel, 0, &uniform(7.0)).unwrap();
         assert!(fuel_pct(&stacked) > 11.0);
 
         // Pressing the lean and advance limits again and again never passes them.
@@ -1004,8 +1131,8 @@ mod tests {
                 *v = clamp_adjustment(Channel::Ignition, *v + ign.step_large);
             }
             tune = start.clone(); // always from the starting tune
-            apply_overlay(&mut tune, Channel::Fuel, &lean).unwrap();
-            apply_overlay(&mut tune, Channel::Ignition, &advance).unwrap();
+            apply_overlay(&mut tune, Channel::Fuel, 0, &lean).unwrap();
+            apply_overlay(&mut tune, Channel::Ignition, 0, &advance).unwrap();
         }
         assert!((fuel_pct(&tune) + 10.0).abs() < 0.4);
         assert_eq!(tune[0x7AA5], 106); // 100 + 6 steps: 2.8 deg, the advance limit
@@ -1106,7 +1233,7 @@ mod tests {
         for id in ["KM557EU2125101", "KM557EU2025002"] {
             let mut buf = editor_buf(id, None);
             fill_table(&mut buf, &channel_info(Channel::Fuel).tables[0], 128);
-            let st = apply_overlay(&mut buf, Channel::Fuel, &uniform(10.0)).unwrap();
+            let st = apply_overlay(&mut buf, Channel::Fuel, 0, &uniform(10.0)).unwrap();
             assert_eq!(Some(st.software), identify_cal_id(id));
             assert_eq!(buf[0x8410], 105);
         }
@@ -1131,34 +1258,113 @@ mod tests {
             }
             let before = other.clone();
             assert!(check_editable(&other).is_err());
-            assert!(apply_overlay(&mut other, Channel::Fuel, &uniform(10.0)).is_err());
+            assert!(apply_overlay(&mut other, Channel::Fuel, 0, &uniform(10.0)).is_err());
             assert_eq!(other, before);
         }
+    }
+
+    /// Each map is adjusted on its own. Changing Map 1 leaves every byte of
+    /// Map 2 as it was, and the reverse; Oil has one map.
+    #[test]
+    fn one_map_is_changed_at_a_time() {
+        assert_eq!(Channel::Fuel.map_count(), 2);
+        assert_eq!(Channel::Ignition.map_count(), 2);
+        assert_eq!(Channel::Oil.map_count(), 1);
+        // Every (channel, map) has its own grid.
+        let mut seen = [false; GRID_COUNT];
+        for (ch, map) in GRID_SLOTS {
+            assert!(map < ch.map_count());
+            assert!(!std::mem::replace(&mut seen[ch.grid_index(map)], true));
+        }
+        assert!(seen.iter().all(|&s| s));
+
+        let mut start = std_buf();
+        for ch in Channel::ALL {
+            for t in channel_info(ch).tables {
+                fill_table(&mut start, t, 120);
+            }
+        }
+        for (ch, map) in GRID_SLOTS {
+            let mut img = start.clone();
+            let st =
+                apply_overlay(&mut img, ch, map, &uniform(channel_info(ch).step_large)).unwrap();
+            let t = &channel_info(ch).tables[map];
+            let (a, b) = (
+                t.data_offset,
+                t.data_offset + t.rows * t.cols * t.elem_bytes,
+            );
+            assert_eq!(st.changed, t.rows * t.cols, "{ch:?} map {map}");
+            assert_ne!(img[a..b], start[a..b]);
+            // Nothing outside that one map moved.
+            assert_eq!(img[..a], start[..a], "{ch:?} map {map}");
+            assert_eq!(img[b..], start[b..], "{ch:?} map {map}");
+        }
+        // There is no Map 2 for oil, and no Map 3 for anything.
+        let mut img = start.clone();
+        assert!(apply_overlay(&mut img, Channel::Oil, 1, &uniform(5.0)).is_err());
+        assert!(apply_overlay(&mut img, Channel::Fuel, 2, &uniform(5.0)).is_err());
+        assert_eq!(img, start);
     }
 
     #[test]
     fn edit_records_use_the_handhelds_format() {
         let mut ov = Overlay::default();
         ov.adj[4][3] = 5.0;
+        let mut grids = [Overlay::default(); GRID_COUNT];
+        grids[Channel::Fuel.grid_index(0)] = ov;
         let rec = EditRecord {
             base: "/tunes/ORIG_ABC.bin".into(),
             base_fp: 0x1234_5678,
             result_fp: 0x9ABC_DEF0,
-            fuel: ov,
-            ign: Overlay::default(),
-            oil: Overlay::default(),
+            grids,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
-        assert_eq!(rec.grid(Channel::Fuel).adj[4][3], 5.0);
+        assert_eq!(rec.grid(Channel::Fuel, 0).adj[4][3], 5.0);
+        assert_eq!(rec.grid(Channel::Fuel, 1).adj[4][3], 0.0);
+
+        // Written with one grid per map, and read back the same.
+        let text = serde_json::to_string(&rec).unwrap();
+        for key in [
+            "\"v\":2",
+            "\"fuel1\":",
+            "\"fuel2\":",
+            "\"ign1\":",
+            "\"ign2\":",
+            "\"oil\":",
+        ] {
+            assert!(text.contains(key), "{key} missing from {text}");
+        }
+        assert!(!text.contains("\"fuel\":") && !text.contains("\"ign\":"));
+        assert_eq!(serde_json::from_str::<EditRecord>(&text).unwrap(), rec);
+
+        // A record from before maps were separate: its one grid went into both
+        // maps, and that is how it opens.
+        let zeros = serde_json::to_string(&Overlay::default()).unwrap();
+        let five = serde_json::to_string(&ov).unwrap();
+        let old = format!(
+            "{{\"base\":\"/tunes/ORIG_ABC.bin\",\"base_fp\":1,\"result_fp\":2,\"fuel\":{five},\"ign\":{zeros},\"oil\":{zeros}}}"
+        );
+        let old: EditRecord = serde_json::from_str(&old).unwrap();
+        assert_eq!(old.grid(Channel::Fuel, 0).adj[4][3], 5.0);
+        assert_eq!(old.grid(Channel::Fuel, 1).adj[4][3], 5.0);
+        assert!(!old.grid(Channel::Ignition, 1).any_nonzero());
+        // A record this editor does not understand is refused, not guessed at.
+        let newer = text.replace("\"v\":2", "\"v\":3");
+        assert!(serde_json::from_str::<EditRecord>(&newer).is_err());
+        let partial = text.replace("\"ign2\":", "\"ign9\":");
+        assert!(serde_json::from_str::<EditRecord>(&partial).is_err());
+
         // A record edited by hand past the limits is pulled back inside them.
         let mut wild = rec.clone();
-        wild.fuel.adj[0][0] = -80.0;
-        wild.ign.adj[0][0] = f32::NAN;
-        wild.oil.adj[0][0] = 900.0;
+        wild.grids[Channel::Fuel.grid_index(1)].adj[0][0] = -80.0;
+        wild.grids[Channel::Ignition.grid_index(0)].adj[0][0] = f32::NAN;
+        wild.grids[Channel::Ignition.grid_index(1)].adj[0][0] = 40.0;
+        wild.grids[Channel::Oil.grid_index(0)].adj[0][0] = 900.0;
         wild.clamp_to_limits();
-        assert_eq!(wild.fuel.adj[0][0], -10.0);
-        assert_eq!(wild.ign.adj[0][0], 0.0);
-        assert_eq!(wild.oil.adj[0][0], 110.0);
+        assert_eq!(wild.grids[1].adj[0][0], -10.0);
+        assert_eq!(wild.grids[2].adj[0][0], 0.0);
+        assert_eq!(wild.grids[3].adj[0][0], 2.8125);
+        assert_eq!(wild.grids[4].adj[0][0], 110.0);
     }
 
     /// Runs the engine over real dumps, when a folder of them is supplied:
@@ -1193,9 +1399,9 @@ mod tests {
                 Ok(sw) => {
                     assert_eq!(identify_cal_id(&cal), Some(sw));
                     let mut edited = img.clone();
-                    for ch in Channel::ALL {
-                        let st = apply_overlay(&mut edited, ch, &ov).unwrap();
-                        assert!(st.changed > 0, "{cal}: {ch:?} changed nothing");
+                    for (ch, map) in GRID_SLOTS {
+                        let st = apply_overlay(&mut edited, ch, map, &ov).unwrap();
+                        assert!(st.changed > 0, "{cal}: {ch:?} map {map} changed nothing");
                     }
                     crate::checksum::fix_checksums(&mut edited).unwrap();
                     // Still the same software, and nothing changed past the calibration area.

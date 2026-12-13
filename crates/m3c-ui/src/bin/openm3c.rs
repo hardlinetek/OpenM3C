@@ -22,7 +22,7 @@ use m3c_core::flasher::{
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
     channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode, Channel,
-    LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
+    GRID_SLOTS, LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1236,6 +1236,8 @@ fn spawn_flash_worker(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
 struct TuneEditorUi {
     session: EditSession,
     channel: Channel,
+    /// Which map of the channel is shown: 0 is Map 1, 1 is Map 2.
+    map: usize,
     /// The real load-axis value each grid row stands for, per channel.
     row_values: [Option<[f32; LOAD_ROWS]>; 3],
 }
@@ -1247,8 +1249,23 @@ impl TuneEditorUi {
         Self {
             session,
             channel: Channel::Fuel,
+            map: 0,
             row_values,
         }
+    }
+
+    /// The map being shown, kept inside what the channel has (Oil has one).
+    fn shown_map(&self) -> usize {
+        self.map.min(self.channel.map_count() - 1)
+    }
+}
+
+/// "Fuel Map 1", "Oil": a map as the editor names it.
+fn map_name(ch: Channel, map: usize) -> String {
+    if ch.map_count() > 1 {
+        format!("{} Map {}", channel_info(ch).name, map + 1)
+    } else {
+        channel_info(ch).name.to_string()
     }
 }
 
@@ -1287,8 +1304,9 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
     let mut open = true;
     let mut save_clicked = false;
     let mut close_clicked = false;
-    let mut zero_channel = false;
+    let mut zero_map = false;
     let mut zero_all = false;
+    let mut copy_to_other = false;
     egui::Window::new("Tune Editor")
         .collapsible(false)
         .resizable(false)
@@ -1337,13 +1355,38 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     ui.selectable_value(&mut ed.channel, ch, channel_info(ch).name);
                 }
             });
+            // Fuel and Ignition have one map per map-switch position. Each is
+            // adjusted on its own; the other is left exactly as it is.
+            let ch = ed.channel;
+            let map = ed.shown_map();
+            if ch.map_count() > 1 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for m in 0..ch.map_count() {
+                        // A dot marks a map that has adjustments entered.
+                        let edited = ed.session.grids[ch.grid_index(m)].any_nonzero();
+                        let label = format!("Map {}{}", m + 1, if edited { " \u{2022}" } else { "" });
+                        if ui.selectable_label(map == m, label).clicked() {
+                            ed.map = m;
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Only Map {} is changed by these values.",
+                            ed.shown_map() + 1
+                        ))
+                        .color(dim)
+                        .small(),
+                    );
+                });
+            }
             ui.add_space(6.0);
 
-            let ch = ed.channel;
+            let map = ed.shown_map();
             let def = channel_info(ch);
             let decimals = if def.mode == AdjustMode::Degrees { 2 } else { 0 };
             let rows = ed.row_values[ch.index()];
-            let grid = &mut ed.session.grids[ch.index()];
+            let grid = &mut ed.session.grids[ch.grid_index(map)];
             egui::Grid::new("tune_editor_grid")
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
@@ -1397,9 +1440,17 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
 
             ui.add_space(8.0);
             let note = match ch {
-                Channel::Fuel => "Fuel is changed through the lambda target (both map switches). The airflow maps are not touched.",
-                Channel::Ignition => "Ignition moves in steps of 0.47 degrees, in both map switches. + is more advance.",
-                Channel::Oil => "Oil changes the oil injection map.",
+                Channel::Fuel => format!(
+                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched.",
+                    map + 1,
+                    2 - map
+                ),
+                Channel::Ignition => format!(
+                    "Ignition moves in steps of 0.47 degrees, in Map {} only. Map {} is not touched. + is more advance.",
+                    map + 1,
+                    2 - map
+                ),
+                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions.".to_string(),
             };
             ui.label(RichText::new(note).color(dim).small());
             ui.label(
@@ -1421,11 +1472,22 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Zero this channel").clicked() {
-                    zero_channel = true;
+                if ui
+                    .button(format!("Zero {}", map_name(ch, map)))
+                    .clicked()
+                {
+                    zero_map = true;
                 }
                 if ui.button("Zero all").clicked() {
                     zero_all = true;
+                }
+                if ch.map_count() > 1
+                    && ui
+                        .button(format!("Copy to Map {}", 2 - map))
+                        .on_hover_text("Replace the other map's values with these, to make the same adjustment in both.")
+                        .clicked()
+                {
+                    copy_to_other = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("  Close  ").clicked() {
@@ -1440,8 +1502,12 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
 
     if zero_all {
         ed.session.grids = Default::default();
-    } else if zero_channel {
-        ed.session.grids[ed.channel.index()] = Default::default();
+    } else if zero_map {
+        ed.session.grids[ed.channel.grid_index(ed.shown_map())] = Default::default();
+    } else if copy_to_other && ed.channel.map_count() > 1 {
+        let from = ed.shown_map();
+        ed.session.grids[ed.channel.grid_index(1 - from)] =
+            ed.session.grids[ed.channel.grid_index(from)];
     }
     if save_clicked {
         EditorAction::Save
@@ -2265,8 +2331,8 @@ impl OpenM3cApp {
             return;
         };
         // What is saved is what can be stored: whole percent, whole ignition steps.
-        for ch in Channel::ALL {
-            for v in ed.session.grids[ch.index()].adj.iter_mut().flatten() {
+        for (ch, map) in GRID_SLOTS {
+            for v in ed.session.grids[ch.grid_index(map)].adj.iter_mut().flatten() {
                 *v = snap_adjustment(ch, *v);
             }
         }
@@ -2300,12 +2366,12 @@ impl OpenM3cApp {
         // Report what was actually applied: the grid is interpolated onto the
         // maps, so the largest change in a map can be a little under the value entered.
         let mut applied = String::new();
-        for ch in Channel::ALL {
-            if let Some(st) = built.stats[ch.index()] {
+        for (ch, map) in GRID_SLOTS {
+            if let Some(st) = built.stats[ch.grid_index(map)] {
                 let def = channel_info(ch);
                 applied.push_str(&format!(
                     "\n  {}: {} to {} {} ({} cells)",
-                    def.name,
+                    map_name(ch, map),
                     format_adjustment(ch, st.min_applied),
                     format_adjustment(ch, st.max_applied),
                     def.unit,
@@ -3612,12 +3678,15 @@ mod tests {
             grids: Default::default(),
         };
         let mut ed = TuneEditorUi::new(session);
-        ed.session.grids[Channel::Fuel.index()].adj[4][4] = 5.0;
-        ed.session.grids[Channel::Ignition.index()].adj[0][0] = -0.9375;
+        ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
+        ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0] = -0.9375;
         ed.row_values[Channel::Fuel.index()] = Some([0.0, 18.0, 36.0, 54.0, 72.0]);
+        assert_eq!(map_name(Channel::Fuel, 1), "Fuel Map 2");
+        assert_eq!(map_name(Channel::Oil, 0), "Oil");
         let ctx = egui::Context::default();
-        for ch in Channel::ALL {
+        for (ch, map) in GRID_SLOTS {
             ed.channel = ch;
+            ed.map = map;
             let mut action = EditorAction::Close;
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 action = draw_tune_editor(ctx, &mut ed);
@@ -3626,8 +3695,13 @@ mod tests {
             assert!(!out.shapes.is_empty(), "{ch:?} drew nothing");
         }
         // Drawing does not disturb the values.
-        assert_eq!(ed.session.grids[Channel::Fuel.index()].adj[4][4], 5.0);
-        assert_eq!(ed.session.grids[Channel::Ignition.index()].adj[0][0], -0.9375);
+        assert_eq!(ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4], 5.0);
+        assert_eq!(ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0], -0.9375);
+        assert!(!ed.session.grids[Channel::Fuel.grid_index(1)].any_nonzero());
+        // Map 2 stays selected when Oil is shown, but Oil has only one map.
+        ed.channel = Channel::Oil;
+        ed.map = 1;
+        assert_eq!(ed.shown_map(), 0);
     }
 
     #[test]

@@ -51,9 +51,14 @@ repaired, and never changes the file you opened.
 
 | Channel | Maps changed | Unit | Limit per cell |
 |---|---|---|---|
-| Fuel | Lambda Setpoint `0x8410`, `0x8578` (throttle x RPM, one per map switch) | percent fuel | -10 to +25 |
-| Ignition | `0x7AA5`, `0x7CFD` (air mass x RPM, one per map switch) | degrees, in steps of 0.47 | -9.4 (retard) to +2.8 (advance) |
+| Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +25 |
+| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | degrees, in steps of 0.47 | -9.4 (retard) to +2.8 (advance) |
 | Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
+
+Fuel and Ignition have one map for each map-switch position. A **Map 1 / Map 2**
+selector picks which one the grid applies to, each map has its own grid, and
+only the selected map is changed; the other is left exactly as it is. **Copy to
+Map 2 / Map 1** repeats an adjustment in the other map. Oil has a single map.
 
 Fuel is changed through the lambda target; the
 airflow maps (`0x9000`, `0x8A76`) are left alone. Each map's own RPM and load
