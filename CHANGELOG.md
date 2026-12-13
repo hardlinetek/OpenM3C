@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.5
+
+The Oil grid is the oil map itself. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Oil has eight RPM columns, the oil map's own** (1792, 3008, 4544, 4992, 5504, 7488, 9024 and 9984 RPM on the verified software), as well as its six load rows. Each cell of the Oil grid is now one cell of the oil map, so a value lands on it in full and nowhere else. 0.5.4 put the rows on the map but kept six columns at fixed engine speeds: in a test, +90 % entered at 7000 RPM reached the map as +68 % at 7488 and +23 % at 5504.
+- Fuel and Ignition are unchanged: a five by six grid spread across their 18- to 30-point axes.
+- The `.adj` record is version 4, with six oil rows of eight. A tune saved earlier still opens: its oil grid is shown cell for cell as what each cell of the map actually received, rounded to whole percent.
+
 ## 0.5.4
 
 The Oil grid uses the oil map's own load rows. Nothing in the read, write or Identify path changed.
