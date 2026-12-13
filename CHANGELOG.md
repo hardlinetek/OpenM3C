@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1
+
+New ignition limits by engine speed, and an expert range behind a warning. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Ignition limits by engine speed.** The old limit allowed the most advance low down and cut it to 3 degrees from 7000 RPM. The limit is now a short table by engine speed, with the most allowed in the mid-range and the least at the top: +10 degrees to 5250 RPM, +14 from 5500 to 7000, +10 from 7500 to 8500, +7 at 9000 and +3 from 9250 up, in straight lines between, taken at each cell's own speed. Retard goes to -26 degrees (was -20).
+- **Expert ignition range.** A checkbox on the Ignition tab allows more: +15 degrees to 5000 RPM, +21 from 6000 to 7000, +20 at 7500, +14 at 8000, the same at the top. The editor warns before turning it on, shows a red line while it is on, and pulls values back (after asking) when it is turned off.
+- A tune saved in the expert range remembers it in its record. A shared adjustment is marked as needing it only if a value really is past the standard limits; loading one asks first, and answering No loads it with its ignition held to the standard limits. Leaving the mark off a hand-edited file does not get values past the standard limits.
+- OpenM3C 0.7.0 and earlier do not know these limits. Loading a shared file from 0.7.1, they hold its ignition to their own older limits and say how many values were pulled back. Opening the record of a tune edited in 0.7.1, they do the same without saying so, so re-save such a tune in 0.7.1.
+
 ## 0.7.0
 
 Cell-by-cell editing of the fuel and ignition maps. Nothing in the read, write or Identify path changed.
