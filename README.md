@@ -69,8 +69,11 @@ damage a two-stroke, which is why those limits are the tighter ones.
 The Oil grid is the oil map itself: six load rows (25, 45, 65, 100, 155 and
 360 mg per cycle) by eight RPM columns (1792 to 9984), labelled with the map's
 own values. Each cell is one cell of the map, so a value lands on it in full.
-Fuel and Ignition use a coarser grid of five rows by six columns spread across
-their axes, and a value between two of the map's points is shared between them.
+Fuel and Ignition use a coarser grid of five rows by six columns. Its rows and
+columns sit on points the maps have: 1500 to 11000 RPM across, and down the
+side 0, 17, 32, 56 and 72 degrees of throttle for Fuel, or 0, 85, 180, 260 and
+360 mg per cycle for Ignition. A value lands on its row and column in full and
+blends to the ones either side.
 
 Ignition is entered in whole degrees. The map stores steps of 0.47 degrees, so
 each value is applied as the nearest whole number of steps: 1 degree lands as

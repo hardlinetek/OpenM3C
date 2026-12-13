@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, image_fingerprint, oil_grid_from_older, ApplyStats, Channel,
-    EcuSoftware, EditRecord, OilLayout, Overlay, GRID_COUNT, GRID_SLOTS,
+    apply_overlay, check_editable, coarse_grid_from_even_rows, image_fingerprint,
+    oil_grid_from_older, ApplyStats, Channel, EcuSoftware, EditRecord, OilLayout, Overlay,
+    GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -125,6 +126,20 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
                 .ok_or_else(|| {
                     refuse("The oil map's axes in the starting tune cannot be read".into())
                 })?;
+        }
+        // A record from before the fuel and ignition rows sat on the maps' own
+        // load points: bring those grids over to the nearest equivalent.
+        if rec.coarse_rows_even {
+            for (ch, map) in GRID_SLOTS {
+                if ch.rows_on_map() {
+                    continue;
+                }
+                let slot = ch.grid_index(map);
+                grids[slot] = coarse_grid_from_even_rows(&base, software, ch, &grids[slot])
+                    .ok_or_else(|| {
+                        refuse("A map's load axis in the starting tune cannot be read".into())
+                    })?;
+            }
         }
         return Ok(OpenOutcome::Ready(Box::new(EditSession {
             opened_path: path.to_path_buf(),
@@ -243,6 +258,7 @@ impl EditSession {
             result_fp: image_fingerprint(&built.image),
             grids: built.grids,
             oil_layout: OilLayout::MapCells,
+            coarse_rows_even: false,
         };
         let text = serde_json::to_string(&rec)
             .map_err(|e| M3cError::Io(std::io::Error::other(e.to_string())))?;
@@ -333,7 +349,7 @@ mod tests {
         let text = std::fs::read_to_string(record_path(&edit1)).unwrap();
         assert!(text.contains("\"base\":\"/tunes/ORIG_BIKE.bin\""), "{text}");
         assert!(text.contains("\"base_fp\":") && text.contains("\"result_fp\":"));
-        assert!(text.contains("\"v\":4") && text.contains("\"fuel1\":[[5.0,"));
+        assert!(text.contains("\"v\":5") && text.contains("\"fuel1\":[[5.0,"));
         assert!(
             text.contains("\"fuel2\":[[0.0,")
                 && text.contains("\"ign2\":")
@@ -536,7 +552,7 @@ mod tests {
         let edit = dir.join("EDIT_ORIG_BIKE.bin");
         s.save(&built, &edit).unwrap();
         let text = std::fs::read_to_string(record_path(&edit)).unwrap();
-        assert!(text.contains("\"v\":4"));
+        assert!(text.contains("\"v\":5"));
         let again = ready(open_for_editing(&edit, None).unwrap());
         assert_eq!(again.grids[Channel::Oil.grid_index(0)].adj[4], [100.0; 8]);
         assert_eq!(again.build().unwrap().image, built.image);

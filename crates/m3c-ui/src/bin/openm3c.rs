@@ -28,7 +28,7 @@ use m3c_core::flasher::{
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
     channel_info, load_row_values, rpm_col_values, snap_adjustment, verified_software_list, AdjustMode,
-    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, RPM_LABELS, RPM_NODES,
+    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1474,37 +1474,27 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 .show(ui, |ui| {
                     ui.label(RichText::new(format!("{} \\ RPM", def.load_name)).color(dim).small());
                     for c in 0..ch.rpm_cols() {
-                        // Oil's columns are the oil map's own RPM columns,
-                        // named by their value. Fuel and Ignition columns are
-                        // at fixed engine speeds.
-                        let rpm = if ch.rows_on_map() {
-                            match cols.and_then(|v| v.get(c)) {
-                                Some(v) => format!("{:.0}\nRPM", v),
-                                None => format!("col {}", c + 1),
-                            }
-                        } else if c == 0 {
-                            format!("{}\nup to {:.0}", RPM_LABELS[c], RPM_NODES[c])
-                        } else {
-                            format!("{}\n{:.0}", RPM_LABELS[c], RPM_NODES[c])
+                        // Each column is named by its engine speed alone;
+                        // the corner label says it is RPM. The first Fuel and
+                        // Ignition column also covers everything below it.
+                        let rpm = match cols.and_then(|v| v.get(c)) {
+                            Some(v) if c == 0 && !ch.rows_on_map() => format!("up to {:.0}", v),
+                            Some(v) => format!("{:.0}", v),
+                            None => format!("col {}", c + 1),
                         };
                         ui.label(RichText::new(rpm).color(dim).small());
                     }
                     ui.end_row();
-                    for r in 0..ch.load_rows() {
-                        // Oil's rows are the oil map's own load rows, named by
-                        // their value. Fuel and Ignition rows are spread evenly
-                        // from low to high.
-                        let value = rows.and_then(|v| v.get(r).copied());
-                        let label = match (ch.rows_on_map(), value) {
-                            (true, Some(v)) => format!("{:.0} {}", v, def.load_unit),
-                            (true, None) => format!("row {}", r + 1),
-                            (false, Some(v)) => {
-                                format!("{}  ({:.0} {})", LOAD_LABELS[r], v, def.load_unit)
-                            }
-                            (false, None) => LOAD_LABELS[r].to_string(),
+                    for (r, row) in grid.adj.iter_mut().enumerate().take(ch.load_rows()) {
+                        // Each row is named by the load it stands for, which
+                        // is one the map itself has.
+                        let label = match rows.and_then(|v| v.get(r)) {
+                            Some(v) => format!("{:.0} {}", v, def.load_unit),
+                            None if ch.rows_on_map() => format!("row {}", r + 1),
+                            None => LOAD_LABELS.get(r).copied().unwrap_or("").to_string(),
                         };
                         ui.label(RichText::new(label).color(dim).small());
-                        for v in grid.adj[r].iter_mut().take(ch.rpm_cols()) {
+                        for v in row.iter_mut().take(ch.rpm_cols()) {
                             // Blue adds (fuel, oil, advance), red takes away.
                             let colour = if *v > 0.0 {
                                 Color32::from_rgb(20, 90, 200)
@@ -1539,12 +1529,12 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             ui.add_space(8.0);
             let note = match ch {
                 Channel::Fuel => format!(
-                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched.",
+                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched. Each row is a throttle angle the map has, so a value lands on that row in full and blends to the rows either side.",
                     map + 1,
                     2 - map
                 ),
                 Channel::Ignition => format!(
-                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step.",
+                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step. Each row is an air mass the map has, so a value lands on that row and blends to the rows either side.",
                     map + 1,
                     2 - map
                 ),

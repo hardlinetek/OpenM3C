@@ -685,10 +685,69 @@ pub fn sample_overlay(ov: &Overlay, rows: usize, rpm_n: f32, load_n: f32) -> f32
     top + (bot - top) * ty
 }
 
+/// Which of a map's load breakpoints the rows of a coarse grid sit on: for
+/// each of `rows` positions spread evenly from the bottom of the axis to the
+/// top, the breakpoint nearest to it (the lower one on a tie). A row then
+/// stands for a load the map really has, so a value entered on it lands on
+/// that row of cells in full. For the verified software this gives 0, 17, 32,
+/// 56 and 72 degrees of throttle for Fuel, and 0, 85, 180, 260 and 360 mg for
+/// Ignition. `None` if the axis has too few distinct points.
+fn row_point_indices(axis: &[f32], rows: usize) -> Option<Vec<usize>> {
+    let (lo, hi) = (*axis.first()?, *axis.last()?);
+    let mut out: Vec<usize> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let target = lo + (hi - lo) * i as f32 / (rows - 1) as f32;
+        let mut best = 0;
+        for (k, v) in axis.iter().enumerate() {
+            if (v - target).abs() < (axis[best] - target).abs() {
+                best = k;
+            }
+        }
+        // Every row must be a different, higher point than the one before.
+        if out.last().is_some_and(|&prev| axis[best] <= axis[prev]) {
+            return None;
+        }
+        out.push(best);
+    }
+    Some(out)
+}
+
+/// Where a load value falls down a coarse grid whose rows sit at the loads
+/// `row_loads`, as a position from 0 (first row) to 1 (last): on a row if it
+/// is that row's load, otherwise between the two rows either side of it.
+fn load_position(row_loads: &[f32], load: f32) -> f32 {
+    let last = row_loads.len() - 1;
+    if load <= row_loads[0] {
+        return 0.0;
+    }
+    for k in 0..last {
+        if load <= row_loads[k + 1] {
+            let t = (load - row_loads[k]) / (row_loads[k + 1] - row_loads[k]);
+            return (k as f32 + t) / last as f32;
+        }
+    }
+    1.0
+}
+
+/// The loads, in raw axis units, that the rows of a coarse grid stand for:
+/// the map's own points from [`row_point_indices`], or evenly spaced values
+/// if the axis does not have enough distinct points.
+fn coarse_row_loads(axis: &[f32], rows: usize) -> Vec<f32> {
+    match row_point_indices(axis, rows) {
+        Some(idx) => idx.into_iter().map(|i| axis[i]).collect(),
+        None => {
+            let (lo, hi) = (axis[0], axis[axis.len() - 1]);
+            (0..rows)
+                .map(|i| lo + (hi - lo) * i as f32 / (rows - 1) as f32)
+                .collect()
+        }
+    }
+}
+
 /// The load-axis value, in display units, that each grid row of `ch` stands
 /// for in its first table (low to high). For Oil these are the map's own load
-/// rows; for Fuel and Ignition they are evenly spaced across the axis. `None`
-/// if the axis cannot be read.
+/// rows. For Fuel and Ignition they are five of the map's own load points,
+/// chosen to be spread across the axis. `None` if the axis cannot be read.
 pub fn load_row_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec<f32>> {
     let def = channel_def(sw, ch);
     let axis = read_axis(image, &def.tables.first()?.load_axis, def.load_scale)?;
@@ -696,12 +755,33 @@ pub fn load_row_values(image: &[u8], sw: EcuSoftware, ch: Channel) -> Option<Vec
     if ch.rows_on_map() {
         return (axis.len() == rows).then_some(axis);
     }
-    let (lo, hi) = (axis[0], axis[axis.len() - 1]);
-    Some(
-        (0..rows)
-            .map(|i| lo + (hi - lo) * i as f32 / (rows - 1) as f32)
-            .collect(),
-    )
+    Some(coarse_row_loads(&axis, rows))
+}
+
+/// Turn a Fuel or Ignition grid from an older edit record, whose five rows
+/// were spread evenly across the load axis, into a grid on the map's own load
+/// points: each row gets what the old grid gave the cells at that row's load,
+/// rounded to the editor's whole numbers. Between rows the two grids blend
+/// differently, so the result is the nearest equivalent, not an exact copy.
+/// `None` if the axis cannot be read.
+pub fn coarse_grid_from_even_rows(
+    image: &[u8],
+    sw: EcuSoftware,
+    ch: Channel,
+    old: &Overlay,
+) -> Option<Overlay> {
+    let axis = read_axis(image, &channel_def(sw, ch).tables.first()?.load_axis, 1.0)?;
+    let rows = ch.load_rows();
+    let (lo, span) = (axis[0], axis[axis.len() - 1] - axis[0]);
+    let mut out = Overlay::default();
+    let cols = ch.rpm_cols();
+    for (row, load) in out.adj.iter_mut().zip(coarse_row_loads(&axis, rows)) {
+        for (c, v) in row.iter_mut().take(cols).enumerate() {
+            let rpm_n = c as f32 / (cols - 1) as f32;
+            *v = snap_adjustment(ch, sample_overlay(old, rows, rpm_n, (load - lo) / span));
+        }
+    }
+    Some(out)
 }
 
 /// The engine speed each grid column of `ch` stands for. For Oil these are
@@ -789,11 +869,11 @@ fn apply_table(
     if rpm_axis.len() != rpm_count || load_axis.len() != load_count {
         return;
     }
-    let load_lo = load_axis[0];
-    let load_span = load_axis[load_axis.len() - 1] - load_lo;
-    // A grid that is the map itself is applied cell for cell. Otherwise each
-    // of the map's breakpoints is placed on the coarse grid by its value.
+    // A grid that is the map itself is applied cell for cell. Otherwise the
+    // grid's rows sit on five of the map's own load points, and each of the
+    // map's breakpoints is placed on or between them by its value.
     let grid_rows = def.channel.load_rows();
+    let row_loads = coarse_row_loads(&load_axis, grid_rows);
     let cell_for_cell =
         def.channel.rows_on_map() && load_count == grid_rows && rpm_count == def.channel.rpm_cols();
     let raw_max: i64 = if t.elem_bytes == 1 { 255 } else { 65535 };
@@ -808,7 +888,7 @@ fn apply_table(
                     ov,
                     grid_rows,
                     rpm_to_grid(rpm_axis[rpm_idx]),
-                    (load_axis[load_idx] - load_lo) / load_span,
+                    load_position(&row_loads, load_axis[load_idx]),
                 )
             }
             .clamp(def.min_adj, def.max_adj);
@@ -915,8 +995,10 @@ pub fn image_fingerprint(data: &[u8]) -> u32 {
 /// either can be adjusted on the other.
 ///
 /// Record versions:
-/// * 4 - one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`); the oil
-///   grid is the oil map itself, six load rows by eight RPM columns.
+/// * 5 - one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`). The oil
+///   grid is the oil map itself, six load rows by eight RPM columns. The rows
+///   of the fuel and ignition grids sit on five of the map's own load points.
+/// * 4 - the fuel and ignition rows were spread evenly across the load axis.
 /// * 3 - the oil grid had the map's six load rows but six columns at
 ///   [`RPM_NODES`].
 /// * 2 - the oil grid had five rows spread evenly across the load axis.
@@ -925,7 +1007,9 @@ pub fn image_fingerprint(data: &[u8]) -> u32 {
 /// Older versions are still read. Version 1 opens as the same grid on both
 /// maps, which is what was done to that tune. An older oil grid is marked by
 /// [`EditRecord::oil_layout`] and converted, once the starting tune is at
-/// hand, by [`oil_grid_from_older`].
+/// hand, by [`oil_grid_from_older`]; evenly spaced fuel and ignition rows are
+/// marked by [`EditRecord::coarse_rows_even`] and converted by
+/// [`coarse_grid_from_even_rows`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawEditRecord", into = "RawEditRecord")]
 pub struct EditRecord {
@@ -941,6 +1025,10 @@ pub struct EditRecord {
     /// How the oil grid is laid out. Anything but [`OilLayout::MapCells`]
     /// must be converted before it is used.
     pub oil_layout: OilLayout,
+    /// True for a record before version 5: the Fuel and Ignition grids have
+    /// rows spread evenly across the load axis and must be converted with
+    /// [`coarse_grid_from_even_rows`] before they are used.
+    pub coarse_rows_even: bool,
 }
 
 type RawGrid = Vec<Vec<f32>>;
@@ -977,7 +1065,12 @@ impl From<EditRecord> for RawEditRecord {
         // An oil grid still in an older layout is written as it was read.
         let (oil_rows, oil_cols) = r.oil_layout.dims();
         RawEditRecord {
-            v: Some(r.oil_layout.version()),
+            // A record still in an older layout is written as it was read.
+            v: Some(if r.coarse_rows_even {
+                r.oil_layout.version()
+            } else {
+                EditRecord::VERSION
+            }),
             fuel1: rows(Channel::Fuel, 0),
             fuel2: rows(Channel::Fuel, 1),
             ign1: rows(Channel::Ignition, 0),
@@ -1001,7 +1094,7 @@ impl TryFrom<RawEditRecord> for EditRecord {
         let oil_layout = match version {
             1 | 2 => OilLayout::EvenRows,
             3 => OilLayout::MapRows,
-            EditRecord::VERSION => OilLayout::MapCells,
+            4 | EditRecord::VERSION => OilLayout::MapCells,
             v => {
                 return Err(format!(
                     "the record is version {v}, which this version of the editor does not know"
@@ -1030,6 +1123,7 @@ impl TryFrom<RawEditRecord> for EditRecord {
             result_fp: r.result_fp,
             grids,
             oil_layout,
+            coarse_rows_even: version < EditRecord::VERSION,
         })
     }
 }
@@ -1038,7 +1132,7 @@ impl EditRecord {
     /// The handheld keeps tunes in this folder of its card.
     pub const CARD_TUNES_DIR: &'static str = "/tunes/";
     /// The record version this editor writes.
-    pub const VERSION: u32 = 4;
+    pub const VERSION: u32 = 5;
 
     /// The grid for one map of a channel (`map` 0 is Map 1).
     pub fn grid(&self, ch: Channel, map: usize) -> &Overlay {
@@ -1356,13 +1450,64 @@ mod tests {
             Some(made)
         );
 
-        // The rows' real values, for the editor to show.
+        // The rows of the Fuel and Ignition grids sit on five of the map's
+        // own load points, spread across the axis, for the editor to show.
         let rows = load_row_values(&buf, EcuSoftware::Sw2021Plus, Channel::Fuel).unwrap();
-        assert!(
-            (rows[0] - 0.0).abs() < 0.01
-                && (rows[2] - 36.0).abs() < 0.01
-                && (rows[4] - 72.0).abs() < 0.01
+        assert_eq!(rows, [0.0, 17.0, 32.0, 56.0, 72.0]);
+        let rows = load_row_values(&buf, EcuSoftware::Sw2021Plus, Channel::Ignition).unwrap();
+        assert_eq!(rows, [0.0, 85.0, 180.0, 260.0, 360.0]);
+        // Evenly spaced targets pick the nearest point, the lower on a tie.
+        assert_eq!(
+            row_point_indices(&[0.0, 1.0, 2.0, 3.0, 4.0], 3),
+            Some(vec![0, 2, 4])
         );
+        assert_eq!(
+            row_point_indices(&[0.0, 1.0, 3.0, 4.0], 3),
+            Some(vec![0, 1, 3])
+        );
+        assert_eq!(row_point_indices(&[0.0, 4.0], 3), None); // too few points
+        assert_eq!(load_position(&[0.0, 10.0, 30.0], 10.0), 0.5);
+        assert_eq!(load_position(&[0.0, 10.0, 30.0], 20.0), 0.75);
+        assert_eq!(load_position(&[0.0, 10.0, 30.0], 99.0), 1.0);
+
+        // So a value on a row lands on that row of cells in full, and blends
+        // to the rows either side. +25 % on the middle fuel row (32 degrees):
+        let fuel = channel_info(Channel::Fuel);
+        let mut img = std_buf();
+        fill_table(&mut img, &fuel.tables[0], 128);
+        let mut ov = Overlay::default();
+        ov.adj[2] = [25.0; MAX_RPM_COLS];
+        let st = apply_overlay(&mut img, Channel::Fuel, 0, &ov).unwrap();
+        let pct = |tps_idx: usize| {
+            let raw = img[fuel.tables[0].data_offset + 9 * 20 + tps_idx] as f64;
+            (1.0 / (raw * 0.003_906_25 + 0.5) - 1.0) * 100.0
+        };
+        assert!((pct(14) - 25.0).abs() < 0.4, "{}", pct(14)); // 32 deg: in full
+        assert!((st.max_applied - 25.0).abs() < 0.4);
+        assert!((pct(13) - 15.0).abs() < 0.4, "{}", pct(13)); // 26 deg: 9/15 of the way from 17
+        assert!((pct(15) - 16.7).abs() < 0.4, "{}", pct(15)); // 40 deg: 16/24 of the way from 56
+        assert_eq!((pct(11), pct(17)), (0.0, 0.0)); // 17 and 56 deg: the rows either side
+                                                    // -4 degrees on the second ignition row (85 mg) is 9 whole steps there.
+        let ign = channel_info(Channel::Ignition);
+        let mut img = std_buf();
+        fill_table(&mut img, &ign.tables[0], 100);
+        let mut ov = Overlay::default();
+        ov.adj[1] = [-4.0; MAX_RPM_COLS];
+        apply_overlay(&mut img, Channel::Ignition, 0, &ov).unwrap();
+        let steps = |air_idx: usize| img[ign.tables[0].data_offset + 7 * 20 + air_idx] as i32 - 100;
+        assert_eq!((steps(0), steps(5), steps(11)), (0, -9, 0)); // 0, 85 and 180 mg
+
+        // A grid from when the rows were evenly spaced (0, 18, 36, 54, 72
+        // degrees) becomes the nearest equivalent on the map's points: each
+        // row shows what the cells at its load received.
+        let mut old = Overlay::default();
+        old.adj[2] = [25.0; MAX_RPM_COLS]; // 36 degrees
+        let made =
+            coarse_grid_from_even_rows(&buf, EcuSoftware::Sw2021Plus, Channel::Fuel, &old).unwrap();
+        let col0: Vec<f32> = (0..5).map(|r| made.adj[r][0]).collect();
+        assert_eq!(col0, [0.0, 0.0, 19.0, 0.0, 0.0]); // 32 deg had 25 * (1 - 4/18)
+        assert_eq!(made.adj[2][..6], [19.0; 6]);
+        assert_eq!(made.adj[2][6..], [0.0; 2]);
     }
 
     /// Adjusting an edited tune means applying the changed grid to the tune it
@@ -1629,6 +1774,7 @@ mod tests {
             result_fp: 0x9ABC_DEF0,
             grids,
             oil_layout: OilLayout::MapCells,
+            coarse_rows_even: false,
         };
         assert_eq!(rec.base_file_name(), "ORIG_ABC.bin");
         assert_eq!(rec.grid(Channel::Fuel, 0).adj[4][3], 5.0);
@@ -1637,7 +1783,7 @@ mod tests {
         // Written with one grid per map, and read back the same.
         let text = serde_json::to_string(&rec).unwrap();
         for key in [
-            "\"v\":4",
+            "\"v\":5",
             "\"fuel1\":",
             "\"fuel2\":",
             "\"ign1\":",
@@ -1663,7 +1809,7 @@ mod tests {
         assert!(!old.grid(Channel::Ignition, 1).any_nonzero());
         // Its oil grid is in the old even spacing, to be converted on opening.
         assert_eq!(old.oil_layout, OilLayout::EvenRows);
-        // Version 4 writes five rows of six for fuel and ignition, and the
+        // Version 5 writes five rows of six for fuel and ignition, and the
         // oil map's own six rows of eight for oil.
         let shape = |key: &str| {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -1678,7 +1824,7 @@ mod tests {
         // Each older version has its own oil shape, and a grid of the wrong
         // shape for its version is refused.
         for v in [2, 3] {
-            let wrong = text.replace("\"v\":4", &format!("\"v\":{v}"));
+            let wrong = text.replace("\"v\":5", &format!("\"v\":{v}"));
             assert!(serde_json::from_str::<EditRecord>(&wrong).is_err(), "v{v}");
         }
         let row6 = "[0.0,0.0,0.0,0.0,0.0,0.0]";
@@ -1686,7 +1832,7 @@ mod tests {
         let with_oil = |v: u32, rows: usize| {
             let oil = vec![row6; rows].join(",");
             format!("{}\"oil\":[{}]}}", &text[..oil_at], oil)
-                .replace("\"v\":4", &format!("\"v\":{v}"))
+                .replace("\"v\":5", &format!("\"v\":{v}"))
         };
         let v3: EditRecord = serde_json::from_str(&with_oil(3, 6)).unwrap();
         assert_eq!(v3.oil_layout, OilLayout::MapRows);
@@ -1694,8 +1840,15 @@ mod tests {
         assert_eq!(v2.oil_layout, OilLayout::EvenRows);
         // An older record is written back in the layout it was read in.
         assert!(serde_json::to_string(&v3).unwrap().contains("\"v\":3"));
+        // Before version 5 the fuel and ignition rows were evenly spaced.
+        assert!(v3.coarse_rows_even && v2.coarse_rows_even && old.coarse_rows_even);
+        assert!(!rec.coarse_rows_even);
+        let v4: EditRecord = serde_json::from_str(&text.replace("\"v\":5", "\"v\":4")).unwrap();
+        assert!(v4.coarse_rows_even);
+        assert_eq!(v4.oil_layout, OilLayout::MapCells);
+        assert!(serde_json::to_string(&v4).unwrap().contains("\"v\":4"));
         // A record this editor does not understand is refused, not guessed at.
-        let newer = text.replace("\"v\":4", "\"v\":5");
+        let newer = text.replace("\"v\":5", "\"v\":6");
         assert!(serde_json::from_str::<EditRecord>(&newer).is_err());
         let partial = text.replace("\"ign2\":", "\"ign9\":");
         assert!(serde_json::from_str::<EditRecord>(&partial).is_err());

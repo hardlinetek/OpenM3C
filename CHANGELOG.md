@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.6
+
+Fuel and Ignition rows sit on loads the maps have. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **The five Fuel and Ignition rows are on the maps' own load points**: 0, 17, 32, 56 and 72 degrees of throttle for Fuel, and 0, 85, 180, 260 and 360 mg per cycle for Ignition, on the verified software. A value entered on a row now lands on that row of the map in full, and blends to the rows either side. The rows were spread evenly (0, 18, 36, 54, 72 degrees; 0, 90, 180, 270, 360 mg), which put three of the five between two of the map's points: in a test, +25 % fuel on the middle row reached the map as +19.5 %, and -4 degrees on the second ignition row as -3.75.
+- The engine-speed columns were already on the maps' points (1500, 3000, 5000, 7000, 9000 and 11000 RPM) and are unchanged. So is Oil, which is the oil map itself.
+- The grid's headings are plain values: columns read `up to 1500`, `3000`, `5000` and so on, and rows read `32 deg` or `180 mg/cyc`. They used to repeat themselves (`5k` over `5000`, `1/2 (36 deg)`).
+- The `.adj` record is version 5. A tune saved earlier still opens: its Fuel and Ignition grids are moved to the new rows as what the cells at each row's load received, rounded to whole numbers. Between rows the old and new grids blend differently, so this is the nearest equivalent, and saving it again can change cells between rows slightly.
+
 ## 0.5.5
 
 The Oil grid is the oil map itself, and no empty console window. Nothing in the read, write or Identify path changed.
