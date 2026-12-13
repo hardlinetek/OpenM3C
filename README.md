@@ -51,9 +51,9 @@ repaired, and never changes the file you opened.
 
 | Channel | Maps changed | Unit | Limit per cell |
 |---|---|---|---|
-| Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +25 |
+| Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +30 (-14 in the expert range) |
 | Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -26 (retard); advance by engine speed: +10 to 5250 RPM, +14 from 5500 to 7000, +10 from 7500 to 8500, +3 from 9250 (more in the expert range) |
-| Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
+| Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +140 (-28 to +200 in the expert range) |
 
 Fuel and Ignition have one map for each map-switch position. A **Map 1 / Map 2**
 selector picks which one the grid applies to, each map has its own grid, and
@@ -85,13 +85,15 @@ direction that damages a two-stroke: up to +10 degrees to 5250 RPM, +14 from
 straight lines between. The limit is applied to each cell of the map at that
 cell's own speed. Retard may go to -26 degrees at any speed.
 
-**Expert ignition range.** A checkbox on the Ignition tab allows more advance:
-up to +15 degrees to 5000 RPM, +21 from 6000 to 7000, +20 at 7500, +14 at
-8000, and the same +7 and +3 at the top. Nothing says
-those values are safe on any engine. The editor warns before turning it on and
-keeps a red line on screen while it is on. A tune saved with it remembers it.
-A shared adjustment that needs it says so, and asks before it loads: answer No
-and its ignition is pulled back to the standard limits.
+**Expert range.** A checkbox in the editor widens the limits in the directions
+that damage a two-stroke: fuel down to -14 %, oil down to -28 % and up to
++200 %, and ignition advance up to +15 degrees to 5000 RPM, +21 from 6000 to
+7000, +20 at 7500 and +14 at 8000 (the same +7 and +3 at the top). Nothing
+says those values are safe on any engine. The editor warns
+before turning it on and keeps a red line on screen while it is on. A tune
+saved with it remembers it. A shared adjustment that needs it says so, and
+asks before it loads: answer No and the values past the standard limits are
+pulled back to them.
 
 **Start from a stock calibration.** The editor adds your values to what is
 already in the file. On a file that was tuned before, they stack on that tune,
