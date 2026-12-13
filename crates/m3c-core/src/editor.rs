@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, image_fingerprint, ApplyStats, EcuSoftware, EditRecord, Overlay,
-    GRID_COUNT, GRID_SLOTS,
+    apply_overlay, check_editable, image_fingerprint, oil_grid_from_even_rows, ApplyStats, Channel,
+    EcuSoftware, EditRecord, Overlay, GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -116,13 +116,23 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
             )));
         }
         let software = check_editable(&base)?;
+        // A record from before the oil grid sat on the map's own load rows:
+        // bring its oil grid over, so it shows what was done to the map.
+        let mut grids = rec.grids;
+        if rec.oil_rows_even {
+            let slot = Channel::Oil.grid_index(0);
+            grids[slot] =
+                oil_grid_from_even_rows(&base, software, &grids[slot]).ok_or_else(|| {
+                    refuse("The oil map's load rows in the starting tune cannot be read".into())
+                })?;
+        }
         return Ok(OpenOutcome::Ready(Box::new(EditSession {
             opened_path: path.to_path_buf(),
             base_path,
             base,
             software,
             readjusting: true,
-            grids: rec.grids,
+            grids,
         })));
     }
 
@@ -232,6 +242,7 @@ impl EditSession {
             base_fp: built.base_fp,
             result_fp: image_fingerprint(&built.image),
             grids: built.grids,
+            oil_rows_even: false,
         };
         let text = serde_json::to_string(&rec)
             .map_err(|e| M3cError::Io(std::io::Error::other(e.to_string())))?;
@@ -251,7 +262,7 @@ mod tests {
     use super::*;
     use crate::checksum::verify_checksums;
     use crate::maps::testutil::*;
-    use crate::maps::{channel_info, Channel, APP_CRC_2021_PLUS};
+    use crate::maps::{channel_info, APP_CRC_2021_PLUS};
 
     /// A fresh, empty folder under the system temp directory.
     fn temp_dir(tag: &str) -> PathBuf {
@@ -299,7 +310,7 @@ mod tests {
         assert!(!s.grids[0].any_nonzero());
         assert!(matches!(s.build(), Err(M3cError::NotEditable(m)) if m == "No changes to save"));
 
-        s.grids[Channel::Fuel.grid_index(0)].adj = [[5.0; 6]; 5];
+        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 5.0);
         s.grids[Channel::Ignition.grid_index(0)].adj[4][4] = -1.0;
         let built = s.build().unwrap();
         assert!((fuel_pct(&built.image) - 5.0).abs() < 0.4);
@@ -322,7 +333,7 @@ mod tests {
         let text = std::fs::read_to_string(record_path(&edit1)).unwrap();
         assert!(text.contains("\"base\":\"/tunes/ORIG_BIKE.bin\""), "{text}");
         assert!(text.contains("\"base_fp\":") && text.contains("\"result_fp\":"));
-        assert!(text.contains("\"v\":2") && text.contains("\"fuel1\":[[5.0,"));
+        assert!(text.contains("\"v\":3") && text.contains("\"fuel1\":[[5.0,"));
         assert!(
             text.contains("\"fuel2\":[[0.0,")
                 && text.contains("\"ign2\":")
@@ -336,7 +347,7 @@ mod tests {
         assert_eq!(again.base_path, stock_path);
         assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[0][0], 5.0);
         assert_eq!(again.grids[Channel::Ignition.grid_index(0)].adj[4][4], -1.0);
-        again.grids[Channel::Fuel.grid_index(0)].adj = [[7.0; 6]; 5];
+        again.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 7.0);
         let built2 = again.build().unwrap();
         assert!((fuel_pct(&built2.image) - 7.0).abs() < 0.4);
         let edit2 = dir.join(again.suggested_file_name());
@@ -367,8 +378,8 @@ mod tests {
 
         // Fuel on Map 1 and ignition on Map 2 only.
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
-        s.grids[Channel::Fuel.grid_index(0)].adj = [[10.0; 6]; 5];
-        s.grids[Channel::Ignition.grid_index(1)].adj = [[-1.0; 6]; 5];
+        s.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 10.0);
+        s.grids[Channel::Ignition.grid_index(1)] = Overlay::filled(5, -1.0);
         let built = s.build().unwrap();
         assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
         assert!(built.stats[Channel::Fuel.grid_index(1)].is_none());
@@ -387,8 +398,8 @@ mod tests {
         // A tune saved by the first editor: +5 % fuel in both maps, with the
         // old one-grid record beside it.
         let mut both = ready(open_for_editing(&stock_path, None).unwrap());
-        both.grids[Channel::Fuel.grid_index(0)].adj = [[5.0; 6]; 5];
-        both.grids[Channel::Fuel.grid_index(1)].adj = [[5.0; 6]; 5];
+        both.grids[Channel::Fuel.grid_index(0)] = Overlay::filled(5, 5.0);
+        both.grids[Channel::Fuel.grid_index(1)] = Overlay::filled(5, 5.0);
         let old_image = both.build().unwrap().image;
         let old_path = dir.join("EDIT_OLD.bin");
         std::fs::write(&old_path, &old_image).unwrap();
@@ -427,11 +438,26 @@ mod tests {
             PathBuf::from(std::env::var("OPENM3C_EDITED_TUNE").expect("set OPENM3C_EDITED_TUNE"));
         let saved = std::fs::read(&path).unwrap();
         let mut s = ready(open_for_editing(&path, None).unwrap());
-        assert_eq!(
-            s.build().unwrap().image,
-            saved,
-            "the record does not reproduce the file"
-        );
+        // A record from an earlier version is converted when it is opened
+        // (whole degrees, the oil grid moved onto the map's rows), so the
+        // rebuild can differ from the file by that rounding. Report it.
+        let rebuilt = s.build().unwrap().image;
+        let differing = rebuilt.iter().zip(&saved).filter(|(a, b)| a != b).count();
+        println!("rebuilt from the record: {differing} bytes differ from the saved file");
+        let oil = &channel_info(Channel::Oil).tables[0];
+        let mut worst = 0.0f64;
+        for i in 0..oil.rows * oil.cols {
+            let off = oil.data_offset + i * 2;
+            let (a, b) = (
+                ((rebuilt[off] as u32) << 8 | rebuilt[off + 1] as u32) as f64,
+                ((saved[off] as u32) << 8 | saved[off + 1] as u32) as f64,
+            );
+            worst = worst.max(((a - b) / b * 100.0).abs());
+        }
+        println!("largest oil difference between rebuild and file: {worst:.2} %");
+        for (r, row) in s.grids[Channel::Oil.grid_index(0)].adj.iter().enumerate() {
+            println!("oil grid row {}: {:?}", r + 1, row);
+        }
         let maps_differing = |img: &[u8], base: &[u8]| {
             let mut out = Vec::new();
             for (ch, map) in GRID_SLOTS {
@@ -474,12 +500,105 @@ mod tests {
             } else {
                 assert_eq!(
                     one[r.clone()],
-                    saved[r],
-                    "Map 1 or oil differs from the saved edit"
+                    rebuilt[r],
+                    "Map 1 or oil changed when Map 2 was zeroed"
                 );
             }
         }
         assert!(verify_checksums(&one).unwrap().all_valid);
+    }
+
+    /// The oil grid has one row for each load row of the oil map, so a value
+    /// lands in full on that row. A record from when the oil grid was five
+    /// evenly spaced rows opens as the grid that does the same to the map.
+    #[test]
+    fn oil_grid_sits_on_the_maps_own_load_rows() {
+        let dir = temp_dir("oilrows");
+        let (stock_path, mut stock) = stock_tune(&dir, "ORIG_BIKE.bin");
+        let oil = &channel_info(Channel::Oil).tables[0];
+        fill_table(&mut stock, oil, 10000);
+        std::fs::write(&stock_path, &stock).unwrap();
+        let cell = |img: &[u8], row: usize, col: usize| {
+            let off = oil.data_offset + (row * oil.cols + col) * 2;
+            ((img[off] as u32) << 8) | img[off + 1] as u32
+        };
+
+        // +100 % on the fifth load row (155 mg) only, at every engine speed.
+        let mut s = ready(open_for_editing(&stock_path, None).unwrap());
+        s.grids[Channel::Oil.grid_index(0)].adj[4] = [100.0; 6];
+        let built = s.build().unwrap();
+        for col in 0..oil.cols {
+            assert_eq!(cell(&built.image, 4, col), 20000, "col {col}"); // in full
+            for row in [0, 1, 2, 3, 5] {
+                assert_eq!(cell(&built.image, row, col), 10000, "row {row} col {col}");
+            }
+        }
+        let edit = dir.join("EDIT_ORIG_BIKE.bin");
+        s.save(&built, &edit).unwrap();
+        let text = std::fs::read_to_string(record_path(&edit)).unwrap();
+        assert!(text.contains("\"v\":3"));
+        let again = ready(open_for_editing(&edit, None).unwrap());
+        assert_eq!(again.grids[Channel::Oil.grid_index(0)].adj[4], [100.0; 6]);
+        assert_eq!(again.build().unwrap().image, built.image);
+
+        // A version 2 record: five evenly spaced rows, +100 % on the top one
+        // and +40 % on the bottom one. The file it describes is built here the
+        // old way, by hand: bottom row (25 mg) +40 %, top row (360 mg) +100 %,
+        // and the rows between by their distance along the axis.
+        let axis = [25.0f32, 45.0, 65.0, 100.0, 155.0, 360.0];
+        let mut old_image = stock.clone();
+        let mut expected = [0u32; 6];
+        for (row, load) in axis.iter().enumerate() {
+            let pos = (load - 25.0) / 335.0 * 4.0; // position down the five rows
+            let pct = if pos <= 1.0 {
+                40.0 * (1.0 - pos)
+            } else if pos >= 3.0 {
+                100.0 * (pos - 3.0)
+            } else {
+                0.0
+            };
+            expected[row] = (10000.0 * (1.0 + pct as f64 / 100.0)).round() as u32;
+            for col in 0..oil.cols {
+                let off = oil.data_offset + (row * oil.cols + col) * 2;
+                old_image[off] = (expected[row] >> 8) as u8;
+                old_image[off + 1] = expected[row] as u8;
+            }
+        }
+        crate::checksum::fix_checksums(&mut old_image).unwrap();
+        let old_path = dir.join("EDIT_OLD.bin");
+        std::fs::write(&old_path, &old_image).unwrap();
+        let z = "[0.0,0.0,0.0,0.0,0.0,0.0]";
+        let zero5 = format!("[{z},{z},{z},{z},{z}]");
+        let oil5 = format!(
+            "[{},{z},{z},{z},{}]",
+            z.replace("0.0", "40.0"),
+            z.replace("0.0", "100.0")
+        );
+        std::fs::write(
+            record_path(&old_path),
+            format!(
+                "{{\"base\":\"/tunes/ORIG_BIKE.bin\",\"base_fp\":{},\"result_fp\":{},\"v\":2,\"fuel1\":{zero5},\"fuel2\":{zero5},\"ign1\":{zero5},\"ign2\":{zero5},\"oil\":{oil5}}}",
+                image_fingerprint(&stock),
+                image_fingerprint(&old_image)
+            ),
+        )
+        .unwrap();
+        let reopened = ready(open_for_editing(&old_path, None).unwrap());
+        let grid = reopened.grids[Channel::Oil.grid_index(0)];
+        // Each of the map's rows shows what that row actually received, to the
+        // nearest whole percent: 40, 30, 21, 4, 0 and 100.
+        let shown: Vec<f32> = (0..6).map(|r| grid.adj[r][0]).collect();
+        assert_eq!(shown, [40.0, 30.0, 21.0, 4.0, 0.0, 100.0]);
+        // Rebuilding gives the same map to within that rounding.
+        let rebuilt = reopened.build().unwrap().image;
+        for (row, want) in expected.iter().enumerate() {
+            let got = cell(&rebuilt, row, 3) as i64;
+            assert!(
+                (got - *want as i64).abs() <= 50,
+                "row {row}: {got} vs {want}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

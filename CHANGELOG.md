@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.4
+
+The Oil grid uses the oil map's own load rows. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Oil has six rows, one for each load row of the oil map** (25, 45, 65, 100, 155 and 360 mg per cycle on the verified software), labelled with those values. A value entered on a row now lands on that row of the map in full. The grid used five rows spread evenly from 25 to 360, but the map's rows are bunched at low load: four of its six rows fell between the editor's first two, and nothing sat between 155 and 360. In a test, +110 % entered on the middle row reached the map as +60 % on the 155 row and nothing on any other.
+- Fuel and Ignition are unchanged: five rows spread evenly across the load axis, which suits their 20-point axes.
+- The `.adj` record is version 3, with six oil rows. A tune saved earlier still opens: its oil grid is shown on the map's rows as what each row actually received, rounded to whole percent.
+
 ## 0.5.3
 
 File names that say which software a read is, and a degree sign on ignition values. Nothing in the read, write or Identify path changed.

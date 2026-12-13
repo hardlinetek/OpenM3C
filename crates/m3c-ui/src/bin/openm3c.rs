@@ -22,7 +22,7 @@ use m3c_core::flasher::{
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
     channel_info, load_row_values, snap_adjustment, verified_software_list, AdjustMode,
-    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, LOAD_ROWS, RPM_COLS, RPM_LABELS, RPM_NODES,
+    ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS, RPM_COLS, RPM_LABELS, RPM_NODES,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
 use m3c_transport::{open_transport, BackendKind};
@@ -1239,7 +1239,7 @@ struct TuneEditorUi {
     /// Which map of the channel is shown: 0 is Map 1, 1 is Map 2.
     map: usize,
     /// The real load-axis value each grid row stands for, per channel.
-    row_values: [Option<[f32; LOAD_ROWS]>; 3],
+    row_values: [Option<Vec<f32>>; 3],
 }
 
 impl TuneEditorUi {
@@ -1453,7 +1453,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             let map = ed.shown_map();
             let def = channel_info(ch);
             let decimals = 0;
-            let rows = ed.row_values[ch.index()];
+            let rows = ed.row_values[ch.index()].as_deref();
             let grid = &mut ed.session.grids[ch.grid_index(map)];
             egui::Grid::new("tune_editor_grid")
                 .spacing([8.0, 6.0])
@@ -1468,10 +1468,18 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                         ui.label(RichText::new(rpm).color(dim).small());
                     }
                     ui.end_row();
-                    for r in 0..LOAD_ROWS {
-                        let label = match rows {
-                            Some(v) => format!("{}  ({:.0} {})", LOAD_LABELS[r], v[r], def.load_unit),
-                            None => LOAD_LABELS[r].to_string(),
+                    for r in 0..ch.load_rows() {
+                        // Oil's rows are the oil map's own load rows, named by
+                        // their value. Fuel and Ignition rows are spread evenly
+                        // from low to high.
+                        let value = rows.and_then(|v| v.get(r).copied());
+                        let label = match (ch.rows_on_map(), value) {
+                            (true, Some(v)) => format!("{:.0} {}", v, def.load_unit),
+                            (true, None) => format!("row {}", r + 1),
+                            (false, Some(v)) => {
+                                format!("{}  ({:.0} {})", LOAD_LABELS[r], v, def.load_unit)
+                            }
+                            (false, None) => LOAD_LABELS[r].to_string(),
                         };
                         ui.label(RichText::new(label).color(dim).small());
                         for v in grid.adj[r].iter_mut() {
@@ -1518,7 +1526,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     map + 1,
                     2 - map
                 ),
-                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions.".to_string(),
+                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions. Each row is one of the map's own load rows, so a value lands on that row in full.".to_string(),
             };
             ui.label(RichText::new(note).color(dim).small());
             ui.label(
@@ -3742,7 +3750,8 @@ mod tests {
         let mut ed = TuneEditorUi::new(session);
         ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
         ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0] = -1.0;
-        ed.row_values[Channel::Fuel.index()] = Some([0.0, 18.0, 36.0, 54.0, 72.0]);
+        ed.row_values[Channel::Fuel.index()] = Some(vec![0.0, 18.0, 36.0, 54.0, 72.0]);
+        ed.row_values[Channel::Oil.index()] = Some(vec![25.0, 45.0, 65.0, 100.0, 155.0, 360.0]);
         assert_eq!(map_name(Channel::Fuel, 1), "Fuel Map 2");
         assert_eq!(map_name(Channel::Oil, 0), "Oil");
         let ctx = egui::Context::default();
