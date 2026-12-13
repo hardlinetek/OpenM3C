@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.7
+
+Wording and labels only. Nothing in the read, write or Identify path changed, and the tune editor applies values exactly as 0.5.6 does.
+
+### Tune Editor
+- **The grid says which way is which.** A line above it reads "Across: engine speed (RPM). Down: engine load, as throttle angle." (or "as air mass per cycle" for Ignition and Oil), and the corner reads `Load \ RPM` instead of `air mass \ RPM`.
+- **Shorter notes under the grid.** Each tab has one short line instead of a paragraph: Fuel "Changes the lambda target. The airflow maps are not touched.", Ignition "+ is more advance. Applied to the nearest 0.47° step.", Oil "Each cell is one cell of the oil map. Same for both map-switch positions." Which map is being changed is already shown beside the Map 1 / Map 2 buttons, and the README has the detail.
+
 ## 0.5.6
 
 Fuel and Ignition rows sit on loads the maps have. Nothing in the read, write or Identify path changed.

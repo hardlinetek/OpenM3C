@@ -1469,10 +1469,22 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             // Eight oil columns fit the window with slightly narrower cells.
             let cell_width = if ch.rpm_cols() > 6 { 66.0 } else { 84.0 };
             let grid = &mut ed.session.grids[ch.grid_index(map)];
+            // Say plainly which way is which before the grid.
+            let load_as = match ch {
+                Channel::Fuel => "throttle angle",
+                Channel::Ignition | Channel::Oil => "air mass per cycle",
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Across: engine speed (RPM).   Down: engine load, as {load_as}."
+                ))
+                .color(dark),
+            );
+            ui.add_space(4.0);
             egui::Grid::new("tune_editor_grid")
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(format!("{} \\ RPM", def.load_name)).color(dim).small());
+                    ui.label(RichText::new("Load \\ RPM").color(dim).small());
                     for c in 0..ch.rpm_cols() {
                         // Each column is named by its engine speed alone;
                         // the corner label says it is RPM. The first Fuel and
@@ -1527,23 +1539,17 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 });
 
             ui.add_space(8.0);
+            // One short line per tab. Which map is changed is already said
+            // beside the Map 1 / Map 2 buttons; the README has the detail.
             let note = match ch {
-                Channel::Fuel => format!(
-                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched. Each row is a throttle angle the map has, so a value lands on that row in full and blends to the rows either side.",
-                    map + 1,
-                    2 - map
-                ),
-                Channel::Ignition => format!(
-                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step. Each row is an air mass the map has, so a value lands on that row and blends to the rows either side.",
-                    map + 1,
-                    2 - map
-                ),
-                Channel::Oil => "Oil changes the oil injection map. It is the same for both map-switch positions. Each cell is one cell of the map (its own load rows and RPM columns), so a value lands on it in full.".to_string(),
+                Channel::Fuel => "Changes the lambda target. The airflow maps are not touched.",
+                Channel::Ignition => "+ is more advance. Applied to the nearest 0.47\u{00B0} step.",
+                Channel::Oil => "Each cell is one cell of the oil map. Same for both map-switch positions.",
             };
             ui.label(RichText::new(note).color(dim).small());
             ui.label(
                 RichText::new(format!(
-                    "Limits per cell: {}{unit} to {}{unit}. Drag a cell, or click it and type.",
+                    "Limits: {}{unit} to {}{unit} per cell. Drag a cell, or click it and type.",
                     format_adjustment(ch, def.min_adj),
                     format_adjustment(ch, def.max_adj),
                     unit = unit_suffix(ch)
