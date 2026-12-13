@@ -85,6 +85,12 @@ direction that damages a two-stroke: up to +8 degrees at 5000 RPM and below,
 applied to each cell of the map at that cell's own speed. Retard may go to -20
 degrees at any speed.
 
+**Start from a stock calibration.** The editor adds your values to what is
+already in the file. On a file that was tuned before, they stack on that tune,
+and engine damage can result. The editor compares the file's fuel, ignition and
+oil maps with the factory ones for its software number, warns if they differ,
+and asks before opening it.
+
 An edited tune remembers how it was made, in an `.adj` file beside it: the
 tune it started from and the grid that was applied. Opening an edited tune
 shows the values already entered, and saving applies the whole grid to the

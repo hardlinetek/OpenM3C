@@ -1338,6 +1338,16 @@ fn applied_summary(stats: &[Option<ApplyStats>; GRID_COUNT]) -> (String, Option<
     (applied, notice)
 }
 
+/// Shown before a file whose fuel, ignition or oil maps are not the factory
+/// ones is opened in the editor.
+const NOT_STOCK_WARNING: &str = "This file's fuel, ignition or oil maps are not the factory ones \
+for its software number, so it has been tuned before.\n\n\
+The Tune Editor adds your values to what is already in the file, and its limits are measured \
+from the file. On a tuned file they stack on that tune: +8 degrees on top of 8 already added \
+is 16. Engine damage can result.\n\n\
+Start from a stock calibration instead.\n\n\
+Open this file anyway?";
+
 /// What to tell the user when the editor will not open a tune.
 fn editor_refusal_text(e: &M3cError) -> String {
     match e {
@@ -1446,6 +1456,16 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 ))
                 .color(dim),
             );
+            // Stays on screen for a file that was opened despite the warning.
+            if !ed.session.stock_maps {
+                ui.label(
+                    RichText::new(
+                        "NOT A STOCK CALIBRATION: your values are added on top of an existing tune.",
+                    )
+                    .strong()
+                    .color(Color32::from_rgb(185, 25, 20)),
+                );
+            }
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
@@ -2435,6 +2455,35 @@ impl OpenM3cApp {
     fn open_tune_editor(&mut self, path: &Path, starting_tune: Option<&Path>) {
         match open_for_editing(path, starting_tune) {
             Ok(OpenOutcome::Ready(session)) => {
+                // The values entered are added to what is in the file. If its
+                // maps are not the factory ones, it was tuned before, and they
+                // would stack on that tune: warn, and open only on a yes.
+                if !session.stock_maps {
+                    let go_on = rfd::MessageDialog::new()
+                        .set_title("Tune Editor - not a stock calibration")
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_description(NOT_STOCK_WARNING)
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show();
+                    if go_on != rfd::MessageDialogResult::Yes {
+                        self.push_log(
+                            LogLevel::Highlight,
+                            &format!(
+                                "Tune editor: {} was not opened: its maps are not the factory ones",
+                                session.base_path.display()
+                            ),
+                        );
+                        return;
+                    }
+                    self.push_log(
+                        LogLevel::Error,
+                        &format!(
+                            "Tune editor: {} does not have the factory fuel, ignition and oil \
+                             maps. Opened anyway at the user's choice.",
+                            session.base_path.display()
+                        ),
+                    );
+                }
                 let what = if session.readjusting {
                     format!(
                         "Tune editor: adjusting {} (made from {}), {}",
@@ -3842,6 +3891,7 @@ mod tests {
             base: vec![0u8; M3C_FLASH_SIZE],
             software: m3c_core::maps::EcuSoftware::Sw2021Plus,
             readjusting: true,
+            stock_maps: false,
             grids: Default::default(),
         };
         let mut ed = TuneEditorUi::new(session);
@@ -3886,6 +3936,7 @@ mod tests {
             base: vec![0u8; M3C_FLASH_SIZE],
             software: m3c_core::maps::EcuSoftware::Sw2021Plus,
             readjusting: true,
+            stock_maps: true,
             grids,
         };
         let mut ed = TuneEditorUi::new(session);

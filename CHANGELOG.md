@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.10
+
+A warning before a previously tuned file is edited. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Warns if the file is not a stock calibration.** The editor adds your values to what is already in the file, and its limits are measured from the file. On a file that was tuned before they stack on that tune: +8 degrees on top of 8 already added is 16. When a file's fuel, ignition or oil maps are not the factory ones for its software number, the editor now says so and asks before opening it, and keeps a red "NOT A STOCK CALIBRATION" line in the window if you go on.
+- The factory maps are known from stock reads: they are byte for byte the same in every stock read of a software number. `KM557EU2025002`, `KM557EU2125101` and `KM557EU2125102` share one set, and `KM557EU2125103` and `KM557EU2125104` another. `KM557EU2025001` is checked against the first set, as the earlier release of `2025002`; no stock read of it has been seen. The two 250 numbers rest on one stock read each.
+- Only the maps the editor changes are compared. A file with factory fuel, ignition and oil maps but other calibration changes is not flagged.
+- A tune made in the Tune Editor is judged by the file it was made from, so re-opening your own edit of a stock file gives no warning.
+
 ## 0.5.9
 
 Wider ignition limits in the tune editor. Nothing in the read, write or Identify path changed.

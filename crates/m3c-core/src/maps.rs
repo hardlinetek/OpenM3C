@@ -694,6 +694,53 @@ pub fn check_editable(image: &[u8]) -> Result<EcuSoftware> {
     Ok(sw)
 }
 
+/// A fingerprint of the maps the editor changes (both Lambda Setpoint maps,
+/// both ignition maps and the oil map), in [`GRID_SLOTS`] order. `None` if a
+/// map does not fit in the image.
+pub fn editor_maps_fingerprint(image: &[u8], sw: EcuSoftware) -> Option<u32> {
+    let mut bytes = Vec::new();
+    for (ch, map) in GRID_SLOTS {
+        let t = channel_def(sw, ch).tables.get(map)?;
+        bytes.extend_from_slice(
+            image.get(t.data_offset..t.data_offset + t.rows * t.cols * t.elem_bytes)?,
+        );
+    }
+    Some(image_fingerprint(&bytes))
+}
+
+/// The factory maps, as [`editor_maps_fingerprint`], for each verified
+/// software. They come from stock reads: the fuel, ignition and oil maps are
+/// byte for byte the same in every stock read of a software number, and the
+/// same across several numbers.
+///
+/// * `0x98F0_10E5` - stock `KM557EU2025002`, `2125101` and `2125102` (seven
+///   reads). `KM557EU2025001` is listed with it: no stock read of that number
+///   has been seen, and it is the earlier release of `2025002`.
+/// * `0x98F0_F83F` - stock `KM557EU2125103` and `2125104` (fifteen reads).
+/// * The two 250 numbers rest on one stock read each.
+const STOCK_MAPS: [(&str, u32); 8] = [
+    ("KM557EU2025001", 0x98F0_10E5),
+    ("KM557EU2025002", 0x98F0_10E5),
+    ("KM557EU2125101", 0x98F0_10E5),
+    ("KM557EU2125102", 0x98F0_10E5),
+    ("KM557EU2125103", 0x98F0_F83F),
+    ("KM557EU2125104", 0x98F0_F83F),
+    ("KM555EU2125101", 0xB3DE_EC28),
+    ("KM555EU2125103", 0xB3DE_6A8B),
+];
+
+/// Whether an image still has the factory fuel, ignition and oil maps for its
+/// software number. The editor's values are added to whatever is in the file
+/// and its limits are measured from it, so on a file that was tuned before
+/// they stack on that tune: `+8` degrees on top of 8 already added is 16.
+/// `None` if the software is not on the verified list.
+pub fn has_stock_maps(image: &[u8]) -> Option<bool> {
+    let cal_id = extract_bin_cal_id(image);
+    let sw = identify_cal_id(&cal_id)?;
+    let stock = STOCK_MAPS.iter().find(|(id, _)| *id == cal_id)?.1;
+    Some(editor_maps_fingerprint(image, sw) == Some(stock))
+}
+
 /// Position of an engine speed across the grid's RPM columns, 0 to 1.
 pub fn rpm_to_grid(rpm: f32) -> f32 {
     let last = RPM_COLS - 1;
@@ -1819,6 +1866,53 @@ mod tests {
         assert_eq!(img, start);
     }
 
+    /// The editor can tell whether a file still has the factory maps. (The
+    /// factory maps themselves are not in this repository; the ignored
+    /// `real_dumps` test checks them against real reads.)
+    #[test]
+    fn tuned_maps_are_told_from_factory_ones() {
+        // Every verified software has a factory fingerprint.
+        for (id, _) in VERIFIED_SOFTWARE {
+            assert!(STOCK_MAPS.iter().any(|(s, _)| *s == id), "{id}");
+        }
+        assert_eq!(STOCK_MAPS.len(), VERIFIED_SOFTWARE.len());
+
+        // The fingerprint covers exactly the maps the editor changes.
+        let mut img = std_buf();
+        for ch in Channel::ALL {
+            for t in channel_info(ch).tables {
+                fill_table(&mut img, t, 120);
+            }
+        }
+        let sw = EcuSoftware::Sw2021Plus;
+        let base = editor_maps_fingerprint(&img, sw).unwrap();
+        for (ch, map) in GRID_SLOTS {
+            let t = &channel_info(ch).tables[map];
+            for off in [
+                t.data_offset,
+                t.data_offset + t.rows * t.cols * t.elem_bytes - 1,
+            ] {
+                let mut changed = img.clone();
+                changed[off] ^= 1;
+                assert_ne!(
+                    editor_maps_fingerprint(&changed, sw),
+                    Some(base),
+                    "{ch:?} map {map}"
+                );
+            }
+        }
+        let mut elsewhere = img.clone();
+        elsewhere[0x9000] ^= 1; // an airflow map: not one the editor changes
+        elsewhere[0xA4C8 - 1] ^= 1; // the byte before the oil map
+        assert_eq!(editor_maps_fingerprint(&elsewhere, sw), Some(base));
+
+        // A made-up image of verified software does not have the factory
+        // maps; unverified software has no answer.
+        assert_eq!(has_stock_maps(&img), Some(false));
+        assert_eq!(has_stock_maps(&editor_buf("KM557EU2125105", None)), None);
+        assert_eq!(has_stock_maps(&[0u8; 100]), None);
+    }
+
     /// A cell cannot hold more than its storage allows (65535 for the oil map).
     /// It is set to that limit, and counted, so the editor can say so.
     #[test]
@@ -1992,6 +2086,7 @@ mod tests {
         let mut files = Vec::new();
         walk(std::path::Path::new(&dir), &mut files);
         let (mut editable, mut refused) = (0, 0);
+        let (mut stock, mut tuned) = (0, 0);
         let mut ov = Overlay::default();
         ov.adj[4][4] = 5.0;
         for f in files {
@@ -2003,6 +2098,11 @@ mod tests {
             match check_editable(&img) {
                 Ok(sw) => {
                     assert_eq!(identify_cal_id(&cal), Some(sw));
+                    match has_stock_maps(&img) {
+                        Some(true) => stock += 1,
+                        Some(false) => tuned += 1,
+                        None => panic!("{cal} is editable but has no factory fingerprint"),
+                    }
                     let mut edited = img.clone();
                     for (ch, map) in GRID_SLOTS {
                         let st = apply_overlay(&mut edited, ch, map, &ov).unwrap();
@@ -2024,6 +2124,8 @@ mod tests {
             }
         }
         println!("real dumps: {editable} editable, {refused} refused");
+        println!("real dumps: {stock} with the factory maps, {tuned} without");
+        assert!(stock > 0);
         assert!(editable > 0);
     }
 }
