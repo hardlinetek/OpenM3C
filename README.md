@@ -52,7 +52,7 @@ repaired, and never changes the file you opened.
 | Channel | Maps changed | Unit | Limit per cell |
 |---|---|---|---|
 | Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +25 |
-| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -9 (retard) to +3 (advance) |
+| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -20 (retard); advance +8 up to 5000 RPM, +3 from 7000 RPM |
 | Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
 
 Fuel and Ignition have one map for each map-switch position. A **Map 1 / Map 2**
@@ -78,6 +78,12 @@ blends to the ones either side.
 Ignition is entered in whole degrees. The map stores steps of 0.47 degrees, so
 each value is applied as the nearest whole number of steps: 1 degree lands as
 0.94, 3 as 2.81, -9 as -8.91. The summary after saving shows what was applied.
+
+Ignition advance is limited by engine speed, because more advance is the
+direction that damages a two-stroke: up to +8 degrees at 5000 RPM and below,
++3 degrees from 7000 RPM up, and a straight line between the two. The limit is
+applied to each cell of the map at that cell's own speed. Retard may go to -20
+degrees at any speed.
 
 An edited tune remembers how it was made, in an `.adj` file beside it: the
 tune it started from and the grid that was applied. Opening an edited tune

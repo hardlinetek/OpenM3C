@@ -416,11 +416,13 @@ const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
     }
 }
 
-// Entered in whole degrees, from 9 of retard to 3 of advance. The map stores
-// steps of 0.46875 deg, so each value is applied as the nearest whole number
-// of steps: 1 deg is 2 steps (0.94 deg), 3 deg is 6 steps (2.81 deg), -9 deg
-// is 19 steps (8.91 deg). What is applied is never more than 0.25 deg from
-// what was entered, and never past 6 steps of advance.
+// Entered in whole degrees: up to 20 of retard, and of advance up to 8 at
+// 5000 RPM and below but only 3 from 7000 RPM up (see max_adjustment_at()).
+// The map stores steps of 0.46875 deg, so each value is applied as the
+// nearest whole number of steps: 1 deg is 2 steps (0.94 deg), 3 deg is 6
+// steps (2.81 deg), 8 deg is 17 steps (7.97 deg), -20 deg is 43 steps
+// (20.16 deg). What is applied is never more than 0.25 deg from what was
+// entered.
 const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
     ChannelDef {
         channel: Channel::Ignition,
@@ -428,8 +430,8 @@ const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
         mode: AdjustMode::Degrees,
         unit_per_raw: IGN_DEG_PER_RAW,
         raw_offset: 0.0,
-        min_adj: -9.0,
-        max_adj: 3.0,
+        min_adj: -20.0,
+        max_adj: IGN_ADVANCE_LOW_RPM,
         step_small: 1.0,
         step_large: 2.0,
         unit: "deg",
@@ -548,7 +550,47 @@ pub fn channel_info(ch: Channel) -> &'static ChannelDef {
     &CHANNELS_2021[ch.index()]
 }
 
-/// Keep a grid value inside the channel's limits.
+/// Ignition advance is limited by engine speed. More advance is the direction
+/// that damages a two-stroke. Up
+/// to [`IGN_ADVANCE_LOW_RPM`] degrees may be added at [`ADVANCE_FULL_RPM`] and
+/// below, only [`IGN_ADVANCE_HIGH_RPM`] at [`ADVANCE_TIGHT_RPM`] and above,
+/// and in between the limit falls in a straight line from one to the other.
+pub const IGN_ADVANCE_LOW_RPM: f32 = 8.0;
+pub const IGN_ADVANCE_HIGH_RPM: f32 = 3.0;
+pub const ADVANCE_FULL_RPM: f32 = 5000.0;
+pub const ADVANCE_TIGHT_RPM: f32 = 7000.0;
+
+/// The most that may be added to a cell of `ch` at engine speed `rpm`. Only
+/// Ignition depends on the speed; the others have one upper limit.
+pub fn max_adjustment_at(ch: Channel, rpm: f32) -> f32 {
+    let def = channel_info(ch);
+    if ch != Channel::Ignition || rpm <= ADVANCE_FULL_RPM {
+        return def.max_adj;
+    }
+    if rpm >= ADVANCE_TIGHT_RPM {
+        return IGN_ADVANCE_HIGH_RPM;
+    }
+    let t = (rpm - ADVANCE_FULL_RPM) / (ADVANCE_TIGHT_RPM - ADVANCE_FULL_RPM);
+    def.max_adj + (IGN_ADVANCE_HIGH_RPM - def.max_adj) * t
+}
+
+/// The upper limit of a grid cell in column `col` of `ch`. Fuel and Ignition
+/// columns are at [`RPM_NODES`]; Oil has one limit for every cell.
+pub fn cell_max(ch: Channel, col: usize) -> f32 {
+    match RPM_NODES.get(col) {
+        Some(&rpm) if !ch.rows_on_map() => max_adjustment_at(ch, rpm),
+        _ => channel_info(ch).max_adj,
+    }
+}
+
+/// Round a grid value in column `col` to what the editor works in and keep
+/// it inside that cell's limits.
+pub fn snap_cell(ch: Channel, col: usize, value: f32) -> f32 {
+    snap_adjustment(ch, value).min(cell_max(ch, col))
+}
+
+/// Keep a grid value inside the channel's widest limits (see [`cell_max`]
+/// for the limit of a particular cell).
 pub fn clamp_adjustment(ch: Channel, value: f32) -> f32 {
     let def = channel_info(ch);
     value.clamp(def.min_adj, def.max_adj)
@@ -778,7 +820,7 @@ pub fn coarse_grid_from_even_rows(
     for (row, load) in out.adj.iter_mut().zip(coarse_row_loads(&axis, rows)) {
         for (c, v) in row.iter_mut().take(cols).enumerate() {
             let rpm_n = c as f32 / (cols - 1) as f32;
-            *v = snap_adjustment(ch, sample_overlay(old, rows, rpm_n, (load - lo) / span));
+            *v = snap_cell(ch, c, sample_overlay(old, rows, rpm_n, (load - lo) / span));
         }
     }
     Some(out)
@@ -891,7 +933,12 @@ fn apply_table(
                     load_position(&row_loads, load_axis[load_idx]),
                 )
             }
-            .clamp(def.min_adj, def.max_adj);
+            // Never past the limits, which for ignition advance depend on the
+            // engine speed of this cell of the map.
+            .clamp(
+                def.min_adj,
+                max_adjustment_at(def.channel, rpm_axis[rpm_idx]),
+            );
             if value == 0.0 {
                 continue;
             }
@@ -1148,10 +1195,12 @@ impl EditRecord {
     /// or off the editor's whole-number steps.
     pub fn clamp_to_limits(&mut self) {
         for (ch, map) in GRID_SLOTS {
-            for v in self.grids[ch.grid_index(map)].adj.iter_mut().flatten() {
-                // Whole numbers too: records written before ignition was
-                // entered in whole degrees hold values such as 0.9375.
-                *v = snap_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
+            for row in self.grids[ch.grid_index(map)].adj.iter_mut() {
+                for (col, v) in row.iter_mut().enumerate() {
+                    // Whole numbers too: records written before ignition was
+                    // entered in whole degrees hold values such as 0.9375.
+                    *v = snap_cell(ch, col, if v.is_finite() { *v } else { 0.0 });
+                }
             }
         }
     }
@@ -1302,9 +1351,24 @@ mod tests {
         assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -10.0);
         assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 110.0);
         assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -10.0);
-        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 3.0); // advance
-        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -9.0); // retard
-                                                                      // Typed values are snapped to what can be stored.
+        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 8.0); // advance, at its widest
+        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -20.0); // retard
+                                                                       // Ignition advance is limited by engine speed: 8 degrees up to 5000
+                                                                       // RPM, 3 from 7000 RPM, falling in a straight line between.
+        assert_eq!(max_adjustment_at(Channel::Ignition, 1000.0), 8.0);
+        assert_eq!(max_adjustment_at(Channel::Ignition, 5000.0), 8.0);
+        assert_eq!(max_adjustment_at(Channel::Ignition, 6000.0), 5.5);
+        assert_eq!(max_adjustment_at(Channel::Ignition, 7000.0), 3.0);
+        assert_eq!(max_adjustment_at(Channel::Ignition, 11000.0), 3.0);
+        assert_eq!(max_adjustment_at(Channel::Fuel, 11000.0), 25.0);
+        let cols: Vec<f32> = (0..6).map(|c| cell_max(Channel::Ignition, c)).collect();
+        assert_eq!(cols, [8.0, 8.0, 8.0, 3.0, 3.0, 3.0]);
+        assert_eq!(cell_max(Channel::Oil, 7), 110.0);
+        assert_eq!(snap_cell(Channel::Ignition, 2, 9.4), 8.0);
+        assert_eq!(snap_cell(Channel::Ignition, 3, 9.4), 3.0);
+        assert_eq!(snap_cell(Channel::Ignition, 3, -30.0), -20.0);
+        assert_eq!(snap_cell(Channel::Fuel, 5, 99.0), 25.0);
+        // Typed values are snapped to what can be stored.
         assert_eq!(snap_adjustment(Channel::Ignition, 0.9375), 1.0);
         assert_eq!(snap_adjustment(Channel::Ignition, -9.375), -9.0);
         assert_eq!(snap_adjustment(Channel::Ignition, 2.8125), 3.0);
@@ -1351,8 +1415,20 @@ mod tests {
         // Whole degrees are applied as the nearest whole number of steps:
         // never more than a quarter of a degree from what was entered, and
         // the limits are 6 steps of advance and 19 of retard.
-        assert_eq!((ign.min_adj, ign.max_adj, ign.step_small), (-9.0, 3.0, 1.0));
-        for (deg, steps) in [(1, 2), (2, 4), (3, 6), (-1, -2), (-4, -9), (-9, -19)] {
+        assert_eq!(
+            (ign.min_adj, ign.max_adj, ign.step_small),
+            (-20.0, 8.0, 1.0)
+        );
+        for (deg, steps) in [
+            (1, 2),
+            (2, 4),
+            (3, 6),
+            (8, 17),
+            (-1, -2),
+            (-4, -9),
+            (-9, -19),
+            (-20, -43),
+        ] {
             let mut img = std_buf();
             fill_table(&mut img, &ign.tables[0], 100);
             let st = apply_overlay(&mut img, Channel::Ignition, 0, &uniform(deg as f32)).unwrap();
@@ -1553,7 +1629,26 @@ mod tests {
             apply_overlay(&mut tune, Channel::Ignition, 0, &advance).unwrap();
         }
         assert!((fuel_pct(&tune) + 10.0).abs() < 0.4);
-        assert_eq!(tune[0x7AA5], 106); // 100 + 6 steps: 2.8 deg, the advance limit
+        // 1000 RPM: 100 + 17 steps, 8 deg, the advance limit low down.
+        assert_eq!(tune[0x7AA5], 117);
+        // 11000 RPM: 100 + 6 steps, 2.8 deg, the advance limit at the top.
+        assert_eq!(tune[0x7AA5 + 29 * 20], 106);
+
+        // Asking for 8 degrees everywhere gives 8 only where it is allowed:
+        // the limit of each cell of the map follows its own engine speed, so
+        // the cells between 5000 and 7000 RPM are held to what lies between.
+        let mut img = start.clone();
+        apply_overlay(&mut img, Channel::Ignition, 0, &uniform(8.0)).unwrap();
+        let steps = |rpm_row: usize| img[0x7AA5 + rpm_row * 20 + 3] as i32 - 100;
+        assert_eq!(steps(14), 17); // 5000 RPM: 8 deg
+        assert_eq!(steps(17), 12); // 6000 RPM: held to 5.5 deg
+        assert_eq!(steps(18), 9); // 6500 RPM: held to 4.25 deg
+        assert_eq!(steps(19), 6); // 7000 RPM: held to 3 deg
+        assert_eq!(steps(27), 6); // 10000 RPM
+                                  // Retard is the same at every speed.
+        let mut img = start.clone();
+        apply_overlay(&mut img, Channel::Ignition, 0, &uniform(-99.0)).unwrap();
+        assert!((0..30).all(|r| img[0x7AA5 + r * 20] == 100 - 43));
 
         // The fingerprint that ties an edit record to its files notices any change.
         assert_eq!(image_fingerprint(&start), image_fingerprint(&start.clone()));
@@ -1858,11 +1953,13 @@ mod tests {
         wild.grids[Channel::Fuel.grid_index(1)].adj[0][0] = -80.0;
         wild.grids[Channel::Ignition.grid_index(0)].adj[0][0] = f32::NAN;
         wild.grids[Channel::Ignition.grid_index(1)].adj[0][0] = 40.0;
+        wild.grids[Channel::Ignition.grid_index(1)].adj[0][4] = 40.0; // the 9000 RPM column
         wild.grids[Channel::Oil.grid_index(0)].adj[0][0] = 900.0;
         wild.clamp_to_limits();
         assert_eq!(wild.grids[1].adj[0][0], -10.0);
         assert_eq!(wild.grids[2].adj[0][0], 0.0);
-        assert_eq!(wild.grids[3].adj[0][0], 3.0);
+        assert_eq!(wild.grids[3].adj[0][0], 8.0);
+        assert_eq!(wild.grids[3].adj[0][4], 3.0);
         // Values from before whole degrees are brought to whole degrees.
         let mut old = rec.clone();
         old.grids[2].adj[1][1] = 0.9375;

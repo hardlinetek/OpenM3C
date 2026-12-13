@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.9
+
+Wider ignition limits in the tune editor. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Ignition retard goes to -20 degrees** (it was -9), at any engine speed.
+- **Ignition advance depends on engine speed**: up to +8 degrees at 5000 RPM and below, and +3 degrees, as before, from 7000 RPM up. Between 5000 and 7000 RPM the limit falls in a straight line from 8 to 3, and it is applied to each cell of the map at that cell's own speed, so 8 degrees entered at 5000 RPM cannot spill past the limit at 6000.
+- More advance is still the direction that damages a two-stroke: the limit is a ceiling, not a recommendation.
+- Fuel and Oil limits are unchanged.
+
 ## 0.5.8
 
 A warning before unsaved tune editor values are lost. Nothing in the read, write or Identify path changed.
