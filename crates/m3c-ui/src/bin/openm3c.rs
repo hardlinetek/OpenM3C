@@ -1498,6 +1498,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                         let label = match (ch.rows_on_map(), value) {
                             (true, Some(v)) => format!("{:.0} {}", v, def.load_unit),
                             (true, None) => format!("row {}", r + 1),
+                            // These rows sit on loads the map itself has.
                             (false, Some(v)) => {
                                 format!("{}  ({:.0} {})", LOAD_LABELS[r], v, def.load_unit)
                             }
@@ -1539,12 +1540,12 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             ui.add_space(8.0);
             let note = match ch {
                 Channel::Fuel => format!(
-                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched.",
+                    "Fuel is changed through the lambda target of Map {} only. Map {} and the airflow maps are not touched. Each row is a throttle angle the map has, so a value lands on that row in full and blends to the rows either side.",
                     map + 1,
                     2 - map
                 ),
                 Channel::Ignition => format!(
-                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step.",
+                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step. Each row is an air mass the map has, so a value lands on that row and blends to the rows either side.",
                     map + 1,
                     2 - map
                 ),
