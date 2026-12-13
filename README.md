@@ -66,6 +66,11 @@ axes are read from the file, so a grid column lands on the map cells at that
 engine speed. Less fuel, less oil and more advance are the directions that
 damage a two-stroke, which is why those limits are the tighter ones.
 
+The Oil grid has six rows, one for each load row of the oil map (25, 45, 65,
+100, 155 and 360 mg per cycle), so a value lands on that row in full. Fuel and
+Ignition have five rows spread evenly from the bottom of the load axis to the
+top, and a value between two of the map's points is shared between them.
+
 Ignition is entered in whole degrees. The map stores steps of 0.47 degrees, so
 each value is applied as the nearest whole number of steps: 1 degree lands as
 0.94, 3 as 2.81, -9 as -8.91. The summary after saving shows what was applied.
