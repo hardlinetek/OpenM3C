@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2
+
+Ignition in whole degrees, and the tune editor says when an adjustment did not fit. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Ignition is entered in whole degrees**, from -9 (retard) to +3 (advance), instead of values such as 0.94 and -9.38. The map stores steps of 0.47 degrees, so each value is applied as the nearest whole number of steps (1 degree lands as 0.94, 3 as 2.81, -9 as -8.91), never more than a quarter of a degree from what was entered. The most advance is unchanged at 6 steps; the most retard is 19 steps, one fewer than before. The summary after saving still shows what was applied to two decimals. A tune saved earlier opens with its ignition values rounded to whole degrees.
+- **Storage limit notice.** A map cell cannot hold a number above its storage limit (65535 for the oil map, 255 for fuel and ignition) or below zero. An adjustment that would pass it was already set to the limit, but nothing said so: +100 % oil on a cell near the top of its range saved as a smaller increase with no warning. The summary after saving now counts the cells at the limit for each map and explains that they changed by less than was entered. The same notice goes in the log.
+
 ## 0.5.1
 
 The tune editor changes one map at a time. Nothing in the read, write or Identify path changed.

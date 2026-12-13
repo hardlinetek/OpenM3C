@@ -52,7 +52,7 @@ repaired, and never changes the file you opened.
 | Channel | Maps changed | Unit | Limit per cell |
 |---|---|---|---|
 | Fuel | Lambda Setpoint, throttle x RPM: Map 1 `0x8410`, Map 2 `0x8578` | percent fuel | -10 to +25 |
-| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | degrees, in steps of 0.47 | -9.4 (retard) to +2.8 (advance) |
+| Ignition | Air mass x RPM: Map 1 `0x7AA5`, Map 2 `0x7CFD` | whole degrees | -9 (retard) to +3 (advance) |
 | Oil | `0xA4C8` (air mass x RPM) | percent | -10 to +110 |
 
 Fuel and Ignition have one map for each map-switch position. A **Map 1 / Map 2**
@@ -65,6 +65,10 @@ airflow maps (`0x9000`, `0x8A76`) are left alone. Each map's own RPM and load
 axes are read from the file, so a grid column lands on the map cells at that
 engine speed. Less fuel, less oil and more advance are the directions that
 damage a two-stroke, which is why those limits are the tighter ones.
+
+Ignition is entered in whole degrees. The map stores steps of 0.47 degrees, so
+each value is applied as the nearest whole number of steps: 1 degree lands as
+0.94, 3 as 2.81, -9 as -8.91. The summary after saving shows what was applied.
 
 An edited tune remembers how it was made, in an `.adj` file beside it: the
 tune it started from and the grid that was applied. Opening an edited tune

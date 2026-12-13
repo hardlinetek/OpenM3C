@@ -300,7 +300,7 @@ mod tests {
         assert!(matches!(s.build(), Err(M3cError::NotEditable(m)) if m == "No changes to save"));
 
         s.grids[Channel::Fuel.grid_index(0)].adj = [[5.0; 6]; 5];
-        s.grids[Channel::Ignition.grid_index(0)].adj[4][4] = -0.9375;
+        s.grids[Channel::Ignition.grid_index(0)].adj[4][4] = -1.0;
         let built = s.build().unwrap();
         assert!((fuel_pct(&built.image) - 5.0).abs() < 0.4);
         assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
@@ -335,10 +335,7 @@ mod tests {
         assert!(again.readjusting);
         assert_eq!(again.base_path, stock_path);
         assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[0][0], 5.0);
-        assert_eq!(
-            again.grids[Channel::Ignition.grid_index(0)].adj[4][4],
-            -0.9375
-        );
+        assert_eq!(again.grids[Channel::Ignition.grid_index(0)].adj[4][4], -1.0);
         again.grids[Channel::Fuel.grid_index(0)].adj = [[7.0; 6]; 5];
         let built2 = again.build().unwrap();
         assert!((fuel_pct(&built2.image) - 7.0).abs() < 0.4);
@@ -371,7 +368,7 @@ mod tests {
         // Fuel on Map 1 and ignition on Map 2 only.
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
         s.grids[Channel::Fuel.grid_index(0)].adj = [[10.0; 6]; 5];
-        s.grids[Channel::Ignition.grid_index(1)].adj = [[-0.9375; 6]; 5];
+        s.grids[Channel::Ignition.grid_index(1)].adj = [[-1.0; 6]; 5];
         let built = s.build().unwrap();
         assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
         assert!(built.stats[Channel::Fuel.grid_index(1)].is_none());
@@ -385,10 +382,7 @@ mod tests {
         assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[2][2], 10.0);
         assert!(!again.grids[Channel::Fuel.grid_index(1)].any_nonzero());
         assert!(!again.grids[Channel::Ignition.grid_index(0)].any_nonzero());
-        assert_eq!(
-            again.grids[Channel::Ignition.grid_index(1)].adj[2][2],
-            -0.9375
-        );
+        assert_eq!(again.grids[Channel::Ignition.grid_index(1)].adj[2][2], -1.0);
 
         // A tune saved by the first editor: +5 % fuel in both maps, with the
         // old one-grid record beside it.
@@ -460,6 +454,18 @@ mod tests {
             "Map 1 only, maps changed: {}",
             maps_differing(&one, &s.base)
         );
+        let built = s.build().unwrap();
+        for (ch, map) in GRID_SLOTS {
+            if let Some(st) = built.stats[ch.grid_index(map)] {
+                println!(
+                    "{} map {}: {} cells changed, {} at the storage limit",
+                    channel_info(ch).name,
+                    map + 1,
+                    st.changed,
+                    st.limited
+                );
+            }
+        }
         for (ch, map) in GRID_SLOTS {
             let t = &crate::maps::channel_def(s.software, ch).tables[map];
             let r = t.data_offset..t.data_offset + t.rows * t.cols * t.elem_bytes;
