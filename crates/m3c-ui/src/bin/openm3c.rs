@@ -1,6 +1,12 @@
 //! `OpenM3C` — Continental M3C CAN Flasher for Tactrix OpenPort 2.0
 //! (Windows 32-bit J2534).
 
+// A release build is a windowed program: without this Windows opens an empty
+// console window behind OpenM3C every time it starts. Nothing is printed to a
+// console (the log is shown in the window and saved to the logs folder). Debug
+// builds keep the console, so a panic message can still be read.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
