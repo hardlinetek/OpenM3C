@@ -1283,8 +1283,8 @@ fn applied_summary(stats: &[Option<ApplyStats>; GRID_COUNT]) -> (String, Option<
         applied.push_str(&format!(
             "\n  {}: {} to {} {} ({} cells)",
             map_name(ch, map),
-            format_adjustment(ch, st.min_applied),
-            format_adjustment(ch, st.max_applied),
+            format_applied(ch, st.min_applied),
+            format_applied(ch, st.max_applied),
             def.unit,
             st.changed
         ));
@@ -1323,8 +1323,15 @@ fn editor_refusal_text(e: &M3cError) -> String {
     }
 }
 
-/// "+5", "-0.94": a grid value in its channel's unit.
-fn format_adjustment(ch: Channel, v: f32) -> String {
+/// "+5", "-9": a value as it is entered in the grid. Every channel is entered
+/// in whole numbers (percent, or degrees).
+fn format_adjustment(_ch: Channel, v: f32) -> String {
+    format!("{:+.0}", v)
+}
+
+/// "+5", "-0.94": what was actually applied to a map. Ignition is stored in
+/// steps of 0.47 degrees, so the whole degrees entered land a little off.
+fn format_applied(ch: Channel, v: f32) -> String {
     match channel_info(ch).mode {
         AdjustMode::Degrees => format!("{:+.2}", v),
         _ => format!("{:+.0}", v),
@@ -1424,7 +1431,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
 
             let map = ed.shown_map();
             let def = channel_info(ch);
-            let decimals = if def.mode == AdjustMode::Degrees { 2 } else { 0 };
+            let decimals = 0;
             let rows = ed.row_values[ch.index()];
             let grid = &mut ed.session.grids[ch.grid_index(map)];
             egui::Grid::new("tune_editor_grid")
@@ -1486,7 +1493,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                     2 - map
                 ),
                 Channel::Ignition => format!(
-                    "Ignition moves in steps of 0.47 degrees, in Map {} only. Map {} is not touched. + is more advance.",
+                    "Ignition is entered in whole degrees, in Map {} only. Map {} is not touched. + is more advance. The map stores steps of 0.47, so each value is applied to the nearest step.",
                     map + 1,
                     2 - map
                 ),
@@ -3712,7 +3719,7 @@ mod tests {
         };
         let mut ed = TuneEditorUi::new(session);
         ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
-        ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0] = -0.9375;
+        ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0] = -1.0;
         ed.row_values[Channel::Fuel.index()] = Some([0.0, 18.0, 36.0, 54.0, 72.0]);
         assert_eq!(map_name(Channel::Fuel, 1), "Fuel Map 2");
         assert_eq!(map_name(Channel::Oil, 0), "Oil");
@@ -3729,7 +3736,7 @@ mod tests {
         }
         // Drawing does not disturb the values.
         assert_eq!(ed.session.grids[Channel::Fuel.grid_index(0)].adj[4][4], 5.0);
-        assert_eq!(ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0], -0.9375);
+        assert_eq!(ed.session.grids[Channel::Ignition.grid_index(1)].adj[0][0], -1.0);
         assert!(!ed.session.grids[Channel::Fuel.grid_index(1)].any_nonzero());
         // Map 2 stays selected when Oil is shown, but Oil has only one map.
         ed.channel = Channel::Oil;
@@ -3768,7 +3775,9 @@ mod tests {
     fn adjustments_are_shown_in_their_channels_unit() {
         assert_eq!(format_adjustment(Channel::Fuel, 5.0), "+5");
         assert_eq!(format_adjustment(Channel::Oil, -10.0), "-10");
-        assert_eq!(format_adjustment(Channel::Ignition, -0.9375), "-0.94");
+        assert_eq!(format_adjustment(Channel::Ignition, -9.0), "-9");
+        assert_eq!(format_applied(Channel::Ignition, -0.9375), "-0.94");
+        assert_eq!(format_applied(Channel::Oil, 109.7), "+110");
     }
 
     #[test]

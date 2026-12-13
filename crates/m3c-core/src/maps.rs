@@ -14,7 +14,8 @@
 //! * **Ignition** - `0x7AA5` / `0x7CFD`, 30 RPM x 20 air mass, U8, one per map
 //!   switch. `degrees = raw * 0.46875 - 30`. Because of that offset a
 //!   percentage of the raw value is meaningless, so ignition is adjusted in
-//!   degrees (whole raw steps).
+//!   degrees. It is entered in whole degrees and applied as the nearest whole
+//!   number of raw steps.
 //! * **Oil** - `0xA4C8`, 6 air mass x 8 RPM, U16, cc/h.
 //!
 //! Each map's own RPM and load axes are read from the image, so a grid column
@@ -320,8 +321,11 @@ const fn fuel_def(tables: &'static [TableDef]) -> ChannelDef {
     }
 }
 
-// Whole raw steps of 0.46875 deg: up to 6 steps (2.8 deg) of advance and 20
-// steps (9.4 deg) of retard, in steps of 1 and 4.
+// Entered in whole degrees, from 9 of retard to 3 of advance. The map stores
+// steps of 0.46875 deg, so each value is applied as the nearest whole number
+// of steps: 1 deg is 2 steps (0.94 deg), 3 deg is 6 steps (2.81 deg), -9 deg
+// is 19 steps (8.91 deg). What is applied is never more than 0.25 deg from
+// what was entered, and never past 6 steps of advance.
 const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
     ChannelDef {
         channel: Channel::Ignition,
@@ -329,10 +333,10 @@ const fn ignition_def(tables: &'static [TableDef]) -> ChannelDef {
         mode: AdjustMode::Degrees,
         unit_per_raw: IGN_DEG_PER_RAW,
         raw_offset: 0.0,
-        min_adj: -20.0 * IGN_DEG_PER_RAW,
-        max_adj: 6.0 * IGN_DEG_PER_RAW,
-        step_small: IGN_DEG_PER_RAW,
-        step_large: 4.0 * IGN_DEG_PER_RAW,
+        min_adj: -9.0,
+        max_adj: 3.0,
+        step_small: 1.0,
+        step_large: 2.0,
         unit: "deg",
         load_name: "air mass",
         load_unit: "mg/cyc",
@@ -455,8 +459,8 @@ pub fn clamp_adjustment(ch: Channel, value: f32) -> f32 {
     value.clamp(def.min_adj, def.max_adj)
 }
 
-/// Round a grid value to what the channel can actually store, inside its
-/// limits: whole percent, or whole ignition steps.
+/// Round a grid value to what the editor works in, inside the channel's
+/// limits: whole percent, or whole degrees.
 pub fn snap_adjustment(ch: Channel, value: f32) -> f32 {
     let def = channel_info(ch);
     let step = def.step_small;
@@ -860,11 +864,14 @@ impl EditRecord {
         self.base.rsplit(['/', '\\']).next().unwrap_or(&self.base)
     }
 
-    /// A record can be edited by hand: never trust its values past the limits.
+    /// A record can be edited by hand: never trust its values past the limits
+    /// or off the editor's whole-number steps.
     pub fn clamp_to_limits(&mut self) {
         for (ch, map) in GRID_SLOTS {
             for v in self.grids[ch.grid_index(map)].adj.iter_mut().flatten() {
-                *v = clamp_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
+                // Whole numbers too: records written before ignition was
+                // entered in whole degrees hold values such as 0.9375.
+                *v = snap_adjustment(ch, if v.is_finite() { *v } else { 0.0 });
             }
         }
     }
@@ -1015,10 +1022,12 @@ mod tests {
         assert_eq!(clamp_adjustment(Channel::Fuel, -100.0), -10.0);
         assert_eq!(clamp_adjustment(Channel::Oil, 999.0), 110.0);
         assert_eq!(clamp_adjustment(Channel::Oil, -99.0), -10.0);
-        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 2.8125); // advance
-        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -9.375); // retard
-                                                                        // Typed values are snapped to what can be stored.
-        assert_eq!(snap_adjustment(Channel::Ignition, 1.0), 0.9375);
+        assert_eq!(clamp_adjustment(Channel::Ignition, 10.0), 3.0); // advance
+        assert_eq!(clamp_adjustment(Channel::Ignition, -30.0), -9.0); // retard
+                                                                      // Typed values are snapped to what can be stored.
+        assert_eq!(snap_adjustment(Channel::Ignition, 0.9375), 1.0);
+        assert_eq!(snap_adjustment(Channel::Ignition, -9.375), -9.0);
+        assert_eq!(snap_adjustment(Channel::Ignition, 2.8125), 3.0);
         assert_eq!(snap_adjustment(Channel::Fuel, 4.6), 5.0);
         assert_eq!(snap_adjustment(Channel::Fuel, 99.0), 25.0);
 
@@ -1057,7 +1066,19 @@ mod tests {
 
         // One step is the smallest change, and it does change the map.
         apply_overlay(&mut buf, Channel::Ignition, 0, &uniform(ign.step_small)).unwrap();
-        assert_eq!(buf[0x7AA5], 99);
+        assert_eq!(buf[0x7AA5], 100); // one degree is two steps
+
+        // Whole degrees are applied as the nearest whole number of steps:
+        // never more than a quarter of a degree from what was entered, and
+        // the limits are 6 steps of advance and 19 of retard.
+        assert_eq!((ign.min_adj, ign.max_adj, ign.step_small), (-9.0, 3.0, 1.0));
+        for (deg, steps) in [(1, 2), (2, 4), (3, 6), (-1, -2), (-4, -9), (-9, -19)] {
+            let mut img = std_buf();
+            fill_table(&mut img, &ign.tables[0], 100);
+            let st = apply_overlay(&mut img, Channel::Ignition, 0, &uniform(deg as f32)).unwrap();
+            assert_eq!(img[0x7AA5] as i32, 100 + steps, "{deg} deg");
+            assert!((st.max_applied - deg as f32).abs() <= 0.25, "{deg} deg");
+        }
     }
 
     /// A grid column lands on the map cells at that engine speed, and the
@@ -1401,7 +1422,16 @@ mod tests {
         wild.clamp_to_limits();
         assert_eq!(wild.grids[1].adj[0][0], -10.0);
         assert_eq!(wild.grids[2].adj[0][0], 0.0);
-        assert_eq!(wild.grids[3].adj[0][0], 2.8125);
+        assert_eq!(wild.grids[3].adj[0][0], 3.0);
+        // Values from before whole degrees are brought to whole degrees.
+        let mut old = rec.clone();
+        old.grids[2].adj[1][1] = 0.9375;
+        old.grids[2].adj[1][2] = -9.375;
+        old.clamp_to_limits();
+        assert_eq!(
+            (old.grids[2].adj[1][1], old.grids[2].adj[1][2]),
+            (1.0, -9.0)
+        );
         assert_eq!(wild.grids[4].adj[0][0], 110.0);
     }
 
