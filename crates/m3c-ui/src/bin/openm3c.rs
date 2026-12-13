@@ -1279,14 +1279,13 @@ fn applied_summary(stats: &[Option<ApplyStats>; GRID_COUNT]) -> (String, Option<
         let Some(st) = stats[ch.grid_index(map)] else {
             continue;
         };
-        let def = channel_info(ch);
         applied.push_str(&format!(
-            "\n  {}: {} to {} {} ({} cells)",
+            "\n  {}: {}{unit} to {}{unit} ({} cells)",
             map_name(ch, map),
             format_applied(ch, st.min_applied),
             format_applied(ch, st.max_applied),
-            def.unit,
-            st.changed
+            st.changed,
+            unit = unit_suffix(ch)
         ));
         if st.limited > 0 {
             applied.push_str(&format!(", {} at the storage limit", st.limited));
@@ -1327,6 +1326,28 @@ fn editor_refusal_text(e: &M3cError) -> String {
 /// in whole numbers (percent, or degrees).
 fn format_adjustment(_ch: Channel, v: f32) -> String {
     format!("{:+.0}", v)
+}
+
+/// The unit as it is written straight after a number: "°" for ignition, so
+/// it cannot be mistaken for a percentage, and " %" for fuel and oil.
+fn unit_suffix(ch: Channel) -> &'static str {
+    match channel_info(ch).mode {
+        AdjustMode::Degrees => "\u{00B0}",
+        _ => " %",
+    }
+}
+
+/// The software number to put in a read's file name: the one stored in the
+/// image itself, which is what says which map definition file fits it. The
+/// ECU's own reply is used only if the image has none (it can be empty, and
+/// the hardware number then stands in for it).
+fn read_name_id(image: &[u8], ecu_reported: &str) -> String {
+    let from_image = extract_bin_cal_id(image);
+    if from_image.is_empty() {
+        ecu_reported.to_string()
+    } else {
+        from_image
+    }
 }
 
 /// "+5", "-0.94": what was actually applied to a map. Ignition is stored in
@@ -1471,7 +1492,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                                             .speed(def.step_small as f64 * 0.2)
                                             .range(def.min_adj..=def.max_adj)
                                             .fixed_decimals(decimals)
-                                            .suffix(format!(" {}", def.unit)),
+                                            .suffix(unit_suffix(ch)),
                                     )
                                 })
                                 .inner;
@@ -1502,10 +1523,10 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
             ui.label(RichText::new(note).color(dim).small());
             ui.label(
                 RichText::new(format!(
-                    "Limits per cell: {} to {} {}. Drag a cell, or click it and type.",
+                    "Limits per cell: {}{unit} to {}{unit}. Drag a cell, or click it and type.",
                     format_adjustment(ch, def.min_adj),
                     format_adjustment(ch, def.max_adj),
-                    def.unit
+                    unit = unit_suffix(ch)
                 ))
                 .color(dim)
                 .small(),
@@ -2075,7 +2096,8 @@ impl OpenM3cApp {
                     }
                 }
                 Evt::ReadFinished { data, cal_id, vin } => {
-                    let default_name = self.build_read_filename(&cal_id, &vin);
+                    let default_name =
+                        self.build_read_filename(&read_name_id(&data, &cal_id), &vin);
                     if let Some(save_path) = rfd::FileDialog::new()
                         .set_title("Save 256 KB M3C Flash Read")
                         .set_file_name(&default_name)
@@ -3759,16 +3781,33 @@ mod tests {
         let mut stats = [None; GRID_COUNT];
         stats[Channel::Fuel.grid_index(0)] = st(90, 0, 1.0, 19.7);
         let (applied, notice) = applied_summary(&stats);
-        assert_eq!(applied, "\n  Fuel Map 1: +1 to +20 % (90 cells)");
+        assert_eq!(applied, "\n  Fuel Map 1: +1 % to +20 % (90 cells)");
         assert!(notice.is_none());
 
         stats[Channel::Ignition.grid_index(1)] = st(12, 1, -9.375, -0.47);
         stats[Channel::Oil.grid_index(0)] = st(8, 4, 25.0, 100.0);
         let (applied, notice) = applied_summary(&stats);
-        assert!(applied.contains("Ignition Map 2: -9.38 to -0.47 deg (12 cells), 1 at the storage limit"));
-        assert!(applied.contains("Oil: +25 to +100 % (8 cells), 4 at the storage limit"));
+        // Ignition carries the degree sign, so it cannot be read as a percentage.
+        assert!(applied.contains("Ignition Map 2: -9.38\u{00B0} to -0.47\u{00B0} (12 cells), 1 at the storage limit"));
+        assert!(applied.contains("Oil: +25 % to +100 % (8 cells), 4 at the storage limit"));
+        assert_eq!(unit_suffix(Channel::Ignition), "\u{00B0}");
+        assert_eq!(unit_suffix(Channel::Fuel), " %");
         let notice = notice.unwrap();
         assert!(notice.starts_with("Storage limit reached: 1 cell in Ignition Map 2, 4 cells in Oil could not"), "{notice}");
+    }
+
+    /// A read is named after the software number inside the image, which is
+    /// what says which map definition file fits it.
+    #[test]
+    fn read_names_use_the_images_software_number() {
+        let mut img = vec![0xFFu8; M3C_FLASH_SIZE];
+        // No software number in the image: what the ECU reported is used.
+        assert_eq!(read_name_id(&img, "A2C00000000"), "A2C00000000");
+        assert_eq!(read_name_id(&img, ""), "");
+        img[0x68F0..0x68FE].copy_from_slice(b"KM557EU2125103");
+        assert_eq!(read_name_id(&img, "A2C00000000"), "KM557EU2125103");
+        assert_eq!(read_name_id(&img, ""), "KM557EU2125103");
+        assert_eq!(read_name_id(&[], "A2C00000000"), "A2C00000000");
     }
 
     #[test]

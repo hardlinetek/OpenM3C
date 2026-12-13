@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.3
+
+File names that say which software a read is, and a degree sign on ignition values. Nothing in the read, write or Identify path changed.
+
+### Read
+- **A read is named after the software number inside the image**, for example `KM557EU2125103_<VIN>_<date>.bin`. The name used what the ECU reported during the read, which can come back empty and was then replaced by the hardware number (`A2C...`), so the name did not say which map definition file fits the file. `KM557EU2125...` and `KM555EU2125...` are 2021+ software; `KM557EU2025...` is 2020 software. If the image holds no software number, the ECU's reply is used as before. Edited tunes are named after the tune they start from, so they follow.
+
+### Tune Editor
+- **Ignition values carry the degree sign** (`-9°`, `+3°`) in the grid, the limits line and the summary after saving, so they cannot be read as percentages. Fuel and oil show `%`.
+
 ## 0.5.2
 
 Ignition in whole degrees, and the tune editor says when an adjustment did not fit. Nothing in the read, write or Identify path changed.
