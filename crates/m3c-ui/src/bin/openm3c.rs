@@ -1248,6 +1248,9 @@ struct TuneEditorUi {
     row_values: [Option<Vec<f32>>; 3],
     /// The engine speed each grid column stands for, per channel.
     col_values: [Option<Vec<f32>>; 3],
+    /// The grids as they were when the tune was opened, to tell whether
+    /// anything has been entered that closing would lose.
+    opened_grids: [m3c_core::maps::Overlay; GRID_COUNT],
 }
 
 impl TuneEditorUi {
@@ -1256,13 +1259,28 @@ impl TuneEditorUi {
             Channel::ALL.map(|ch| load_row_values(&session.base, session.software, ch));
         let col_values =
             Channel::ALL.map(|ch| rpm_col_values(&session.base, session.software, ch));
+        let opened_grids = session.grids;
         Self {
             session,
             channel: Channel::Fuel,
             map: 0,
             row_values,
             col_values,
+            opened_grids,
         }
+    }
+
+    /// True if the grids differ from how the tune was opened, so closing now
+    /// would lose what was entered. Values are compared as they would be
+    /// saved (whole numbers), so a cell dragged away and back does not count.
+    fn has_unsaved_changes(&self) -> bool {
+        GRID_SLOTS.iter().any(|&(ch, map)| {
+            let slot = ch.grid_index(map);
+            let now = self.session.grids[slot].adj.iter().flatten();
+            let then = self.opened_grids[slot].adj.iter().flatten();
+            now.zip(then)
+                .any(|(a, b)| snap_adjustment(ch, *a) != snap_adjustment(ch, *b))
+        })
     }
 
     /// The map being shown, kept inside what the channel has (Oil has one).
@@ -2356,7 +2374,33 @@ impl OpenM3cApp {
 
     // --- Tune editor ---------------------------------------------------------
 
+    /// Ask before throwing away values entered in the tune editor. True if
+    /// there is nothing to lose, or the user chose to discard it.
+    fn confirm_discard_tune_edits(&self) -> bool {
+        let unsaved = self
+            .tune_editor
+            .as_ref()
+            .is_some_and(TuneEditorUi::has_unsaved_changes);
+        if !unsaved {
+            return true;
+        }
+        rfd::MessageDialog::new()
+            .set_title("Tune Editor")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(
+                "The values you entered have not been saved as a tune.\n\n\
+                 Close the Tune Editor and lose them?",
+            )
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
+    }
+
     fn prompt_open_tune_editor(&mut self) {
+        // Opening another tune replaces the one being edited.
+        if !self.confirm_discard_tune_edits() {
+            return;
+        }
         let Some(path) = rfd::FileDialog::new()
             .set_title("Select the 256 KB .bin to edit")
             .add_filter("M3C Flash Binary", &["bin"])
@@ -2508,7 +2552,11 @@ impl OpenM3cApp {
         };
         match draw_tune_editor(ctx, ed) {
             EditorAction::Save => self.save_tune_editor(),
-            EditorAction::Close => self.tune_editor = None,
+            EditorAction::Close => {
+                if self.confirm_discard_tune_edits() {
+                    self.tune_editor = None;
+                }
+            }
             EditorAction::None => {}
         }
     }
@@ -2861,6 +2909,16 @@ impl eframe::App for OpenM3cApp {
                  Interrupting a flash write can permanently brick the ECU."
                     .into(),
             ));
+        }
+
+        // Closing the window with values entered in the tune editor but not
+        // saved would lose them without a word: ask first.
+        if !self.busy && ctx.input(|i| i.viewport().close_requested()) {
+            if self.confirm_discard_tune_edits() {
+                self.tune_editor = None;
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
 
         // 1. Black Top Menu Bar (Settings | Logs ▾ | Open .bin | Check / Fix CRC | Tune Editor | Release ECU)
@@ -3794,6 +3852,32 @@ mod tests {
         ed.channel = Channel::Oil;
         ed.map = 1;
         assert_eq!(ed.shown_map(), 0);
+    }
+
+    /// Closing the editor warns only when something entered would be lost.
+    #[test]
+    fn unsaved_changes_are_noticed() {
+        let mut grids: [m3c_core::maps::Overlay; GRID_COUNT] = Default::default();
+        grids[Channel::Oil.grid_index(0)].adj[0][0] = 20.0; // an edited tune, re-opened
+        let session = EditSession {
+            opened_path: PathBuf::from("EDIT_ORIG_BIKE.bin"),
+            base_path: PathBuf::from("ORIG_BIKE.bin"),
+            base: vec![0u8; M3C_FLASH_SIZE],
+            software: m3c_core::maps::EcuSoftware::Sw2021Plus,
+            readjusting: true,
+            grids,
+        };
+        let mut ed = TuneEditorUi::new(session);
+        assert!(!ed.has_unsaved_changes()); // as opened, with its earlier values
+        ed.session.grids[Channel::Fuel.grid_index(1)].adj[2][3] = 5.0;
+        assert!(ed.has_unsaved_changes());
+        ed.session.grids[Channel::Fuel.grid_index(1)].adj[2][3] = 0.0;
+        assert!(!ed.has_unsaved_changes()); // put back
+        // A cell part-way through a drag that would save as the same value.
+        ed.session.grids[Channel::Fuel.grid_index(0)].adj[0][0] = 0.3;
+        assert!(!ed.has_unsaved_changes());
+        ed.session.grids[Channel::Oil.grid_index(0)].adj[0][0] = 0.0; // an earlier value removed
+        assert!(ed.has_unsaved_changes());
     }
 
     /// Cells that hit the largest value a map can hold are reported, per map.
