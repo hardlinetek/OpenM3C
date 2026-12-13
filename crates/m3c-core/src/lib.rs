@@ -9,6 +9,7 @@ pub mod editor;
 pub mod flasher;
 pub mod maps;
 pub mod sample;
+pub mod share;
 
 use std::time::Duration;
 use thiserror::Error;
