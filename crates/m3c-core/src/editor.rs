@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use crate::checksum::fix_checksums;
 use crate::maps::{
-    apply_overlay, check_editable, image_fingerprint, ApplyStats, Channel, EcuSoftware, EditRecord,
-    Overlay,
+    apply_overlay, check_editable, image_fingerprint, ApplyStats, EcuSoftware, EditRecord, Overlay,
+    GRID_COUNT, GRID_SLOTS,
 };
 use crate::{M3cError, Result};
 
@@ -55,8 +55,8 @@ pub struct EditSession {
     pub software: EcuSoftware,
     /// True when an edited tune was opened: the grids hold what was entered before.
     pub readjusting: bool,
-    /// The grids, indexed by [`Channel::index`].
-    pub grids: [Overlay; 3],
+    /// One grid per map, indexed by [`crate::maps::Channel::grid_index`].
+    pub grids: [Overlay; GRID_COUNT],
 }
 
 /// The result of [`open_for_editing`].
@@ -122,7 +122,7 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
             base,
             software,
             readjusting: true,
-            grids: [rec.fuel, rec.ign, rec.oil],
+            grids: rec.grids,
         })));
     }
 
@@ -143,7 +143,7 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
         base: opened,
         software,
         readjusting: false,
-        grids: [Overlay::default(); 3],
+        grids: [Overlay::default(); GRID_COUNT],
     })))
 }
 
@@ -152,28 +152,30 @@ pub fn open_for_editing(path: &Path, starting_tune: Option<&Path>) -> Result<Ope
 pub struct BuiltTune {
     /// The edited image, checksums repaired.
     pub image: Vec<u8>,
-    /// What each channel actually did (`None` where its grid was all zero).
-    pub stats: [Option<ApplyStats>; 3],
+    /// What was actually done to each map (`None` where its grid was all zero),
+    /// indexed like the grids.
+    pub stats: [Option<ApplyStats>; GRID_COUNT],
     /// Checksum headers that were rewritten.
     pub crc_fixed: usize,
     base_fp: u32,
-    grids: [Overlay; 3],
+    grids: [Overlay; GRID_COUNT],
 }
 
 impl EditSession {
     /// Apply the grids to the starting tune and repair the checksums.
     pub fn build(&self) -> Result<BuiltTune> {
         let mut image = self.base.clone();
-        let mut stats = [None; 3];
+        let mut stats = [None; GRID_COUNT];
         let mut changed = 0;
-        for ch in Channel::ALL {
-            let grid = &self.grids[ch.index()];
+        for (ch, map) in GRID_SLOTS {
+            let slot = ch.grid_index(map);
+            let grid = &self.grids[slot];
             if !grid.any_nonzero() {
                 continue;
             }
-            let st = apply_overlay(&mut image, ch, grid)?;
+            let st = apply_overlay(&mut image, ch, map, grid)?;
             changed += st.changed;
-            stats[ch.index()] = Some(st);
+            stats[slot] = Some(st);
         }
         if changed == 0 {
             return Err(refuse("No changes to save".into()));
@@ -229,9 +231,7 @@ impl EditSession {
             ),
             base_fp: built.base_fp,
             result_fp: image_fingerprint(&built.image),
-            fuel: built.grids[Channel::Fuel.index()],
-            ign: built.grids[Channel::Ignition.index()],
-            oil: built.grids[Channel::Oil.index()],
+            grids: built.grids,
         };
         let text = serde_json::to_string(&rec)
             .map_err(|e| M3cError::Io(std::io::Error::other(e.to_string())))?;
@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use crate::checksum::verify_checksums;
     use crate::maps::testutil::*;
-    use crate::maps::{channel_info, APP_CRC_2021_PLUS};
+    use crate::maps::{channel_info, Channel, APP_CRC_2021_PLUS};
 
     /// A fresh, empty folder under the system temp directory.
     fn temp_dir(tag: &str) -> PathBuf {
@@ -299,12 +299,12 @@ mod tests {
         assert!(!s.grids[0].any_nonzero());
         assert!(matches!(s.build(), Err(M3cError::NotEditable(m)) if m == "No changes to save"));
 
-        s.grids[Channel::Fuel.index()].adj = [[5.0; 6]; 5];
-        s.grids[Channel::Ignition.index()].adj[4][4] = -0.9375;
+        s.grids[Channel::Fuel.grid_index(0)].adj = [[5.0; 6]; 5];
+        s.grids[Channel::Ignition.grid_index(0)].adj[4][4] = -0.9375;
         let built = s.build().unwrap();
         assert!((fuel_pct(&built.image) - 5.0).abs() < 0.4);
-        assert!(built.stats[Channel::Fuel.index()].is_some());
-        assert!(built.stats[Channel::Oil.index()].is_none());
+        assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
+        assert!(built.stats[Channel::Oil.grid_index(0)].is_none());
         assert_eq!(s.suggested_file_name(), "EDIT_ORIG_BIKE.bin");
         let edit1 = dir.join(s.suggested_file_name());
         s.save(&built, &edit1).unwrap();
@@ -322,9 +322,10 @@ mod tests {
         let text = std::fs::read_to_string(record_path(&edit1)).unwrap();
         assert!(text.contains("\"base\":\"/tunes/ORIG_BIKE.bin\""), "{text}");
         assert!(text.contains("\"base_fp\":") && text.contains("\"result_fp\":"));
+        assert!(text.contains("\"v\":2") && text.contains("\"fuel1\":[[5.0,"));
         assert!(
-            text.contains("\"fuel\":[[5.0,")
-                && text.contains("\"ign\":")
+            text.contains("\"fuel2\":[[0.0,")
+                && text.contains("\"ign2\":")
                 && text.contains("\"oil\":")
         );
 
@@ -333,9 +334,12 @@ mod tests {
         let mut again = ready(open_for_editing(&edit1, None).unwrap());
         assert!(again.readjusting);
         assert_eq!(again.base_path, stock_path);
-        assert_eq!(again.grids[Channel::Fuel.index()].adj[0][0], 5.0);
-        assert_eq!(again.grids[Channel::Ignition.index()].adj[4][4], -0.9375);
-        again.grids[Channel::Fuel.index()].adj = [[7.0; 6]; 5];
+        assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[0][0], 5.0);
+        assert_eq!(
+            again.grids[Channel::Ignition.grid_index(0)].adj[4][4],
+            -0.9375
+        );
+        again.grids[Channel::Fuel.grid_index(0)].adj = [[7.0; 6]; 5];
         let built2 = again.build().unwrap();
         assert!((fuel_pct(&built2.image) - 7.0).abs() < 0.4);
         let edit2 = dir.join(again.suggested_file_name());
@@ -351,12 +355,133 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Map 1 and Map 2 are edited separately, and a record made when one grid
+    /// went into both maps still opens as what was really done.
+    #[test]
+    fn maps_are_edited_separately_and_old_records_still_open() {
+        let dir = temp_dir("permap");
+        let (stock_path, stock) = stock_tune(&dir, "ORIG_BIKE.bin");
+        let (l1, l2, i1, i2) = (
+            0x8410..0x8410 + 360,
+            0x8578..0x8578 + 360,
+            0x7AA5..0x7AA5 + 600,
+            0x7CFD..0x7CFD + 600,
+        );
+
+        // Fuel on Map 1 and ignition on Map 2 only.
+        let mut s = ready(open_for_editing(&stock_path, None).unwrap());
+        s.grids[Channel::Fuel.grid_index(0)].adj = [[10.0; 6]; 5];
+        s.grids[Channel::Ignition.grid_index(1)].adj = [[-0.9375; 6]; 5];
+        let built = s.build().unwrap();
+        assert!(built.stats[Channel::Fuel.grid_index(0)].is_some());
+        assert!(built.stats[Channel::Fuel.grid_index(1)].is_none());
+        assert_ne!(built.image[l1.clone()], stock[l1.clone()]);
+        assert_eq!(built.image[l2.clone()], stock[l2.clone()]);
+        assert_eq!(built.image[i1.clone()], stock[i1.clone()]);
+        assert_ne!(built.image[i2.clone()], stock[i2.clone()]);
+        let edit = dir.join("EDIT_ORIG_BIKE.bin");
+        s.save(&built, &edit).unwrap();
+        let again = ready(open_for_editing(&edit, None).unwrap());
+        assert_eq!(again.grids[Channel::Fuel.grid_index(0)].adj[2][2], 10.0);
+        assert!(!again.grids[Channel::Fuel.grid_index(1)].any_nonzero());
+        assert!(!again.grids[Channel::Ignition.grid_index(0)].any_nonzero());
+        assert_eq!(
+            again.grids[Channel::Ignition.grid_index(1)].adj[2][2],
+            -0.9375
+        );
+
+        // A tune saved by the first editor: +5 % fuel in both maps, with the
+        // old one-grid record beside it.
+        let mut both = ready(open_for_editing(&stock_path, None).unwrap());
+        both.grids[Channel::Fuel.grid_index(0)].adj = [[5.0; 6]; 5];
+        both.grids[Channel::Fuel.grid_index(1)].adj = [[5.0; 6]; 5];
+        let old_image = both.build().unwrap().image;
+        let old_path = dir.join("EDIT_OLD.bin");
+        std::fs::write(&old_path, &old_image).unwrap();
+        let five = "[[5.0,5.0,5.0,5.0,5.0,5.0],[5.0,5.0,5.0,5.0,5.0,5.0],[5.0,5.0,5.0,5.0,5.0,5.0],[5.0,5.0,5.0,5.0,5.0,5.0],[5.0,5.0,5.0,5.0,5.0,5.0]]";
+        let zero = five.replace("5.0", "0.0");
+        std::fs::write(
+            record_path(&old_path),
+            format!(
+                "{{\"base\":\"/tunes/ORIG_BIKE.bin\",\"base_fp\":{},\"result_fp\":{},\"fuel\":{five},\"ign\":{zero},\"oil\":{zero}}}",
+                image_fingerprint(&stock),
+                image_fingerprint(&old_image)
+            ),
+        )
+        .unwrap();
+        // It opens showing +5 in both maps, and rebuilds to the very same file.
+        let mut reopened = ready(open_for_editing(&old_path, None).unwrap());
+        assert_eq!(reopened.grids[Channel::Fuel.grid_index(0)].adj[0][0], 5.0);
+        assert_eq!(reopened.grids[Channel::Fuel.grid_index(1)].adj[0][0], 5.0);
+        assert_eq!(reopened.build().unwrap().image, old_image);
+        // From there Map 2 can be put back to stock on its own.
+        reopened.grids[Channel::Fuel.grid_index(1)] = Overlay::default();
+        let fixed = reopened.build().unwrap().image;
+        assert_eq!(fixed[l2.clone()], stock[l2]);
+        assert_eq!(fixed[l1.clone()], old_image[l1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Checks a real edited tune, when one is supplied (it is only read):
+    /// `OPENM3C_EDITED_TUNE=<EDIT file> cargo test -p m3c-core -- --ignored real_edited_tune`.
+    /// Its record must reproduce the file exactly, and with the Map 2 grids
+    /// zeroed, Map 2 must come out as it is in the starting tune.
+    #[test]
+    #[ignore = "needs OPENM3C_EDITED_TUNE pointing at an edited .bin with its .adj and starting tune"]
+    fn real_edited_tune() {
+        let path =
+            PathBuf::from(std::env::var("OPENM3C_EDITED_TUNE").expect("set OPENM3C_EDITED_TUNE"));
+        let saved = std::fs::read(&path).unwrap();
+        let mut s = ready(open_for_editing(&path, None).unwrap());
+        assert_eq!(
+            s.build().unwrap().image,
+            saved,
+            "the record does not reproduce the file"
+        );
+        let maps_differing = |img: &[u8], base: &[u8]| {
+            let mut out = Vec::new();
+            for (ch, map) in GRID_SLOTS {
+                let t = &crate::maps::channel_def(s.software, ch).tables[map];
+                let r = t.data_offset..t.data_offset + t.rows * t.cols * t.elem_bytes;
+                if img[r.clone()] != base[r] {
+                    out.push(format!("{} map {}", channel_info(ch).name, map + 1));
+                }
+            }
+            out.join(", ")
+        };
+        println!(
+            "as saved, maps changed: {}",
+            maps_differing(&saved, &s.base)
+        );
+        s.grids[Channel::Fuel.grid_index(1)] = Overlay::default();
+        s.grids[Channel::Ignition.grid_index(1)] = Overlay::default();
+        let one = s.build().unwrap().image;
+        println!(
+            "Map 1 only, maps changed: {}",
+            maps_differing(&one, &s.base)
+        );
+        for (ch, map) in GRID_SLOTS {
+            let t = &crate::maps::channel_def(s.software, ch).tables[map];
+            let r = t.data_offset..t.data_offset + t.rows * t.cols * t.elem_bytes;
+            if map == 1 {
+                assert_eq!(one[r.clone()], s.base[r], "Map 2 changed");
+            } else {
+                assert_eq!(
+                    one[r.clone()],
+                    saved[r],
+                    "Map 1 or oil differs from the saved edit"
+                );
+            }
+        }
+        assert!(verify_checksums(&one).unwrap().all_valid);
+    }
+
     #[test]
     fn an_edited_tune_needs_its_record_and_its_starting_tune() {
         let dir = temp_dir("refusals");
         let (stock_path, _) = stock_tune(&dir, "ORIG_BIKE.bin");
         let mut s = ready(open_for_editing(&stock_path, None).unwrap());
-        s.grids[Channel::Fuel.index()].adj[4][4] = 5.0;
+        s.grids[Channel::Fuel.grid_index(0)].adj[4][4] = 5.0;
         let built = s.build().unwrap();
         let edit = dir.join("EDIT_ORIG_BIKE.bin");
         s.save(&built, &edit).unwrap();
@@ -372,7 +497,7 @@ mod tests {
         }
         let found = ready(open_for_editing(&edit, Some(&moved)).unwrap());
         assert_eq!(found.base_path, moved);
-        assert_eq!(found.grids[Channel::Fuel.index()].adj[4][4], 5.0);
+        assert_eq!(found.grids[Channel::Fuel.grid_index(0)].adj[4][4], 5.0);
 
         // A different file offered as the starting tune is refused.
         let (other_path, _) = stock_tune(&elsewhere, "other.bin");
@@ -403,7 +528,7 @@ mod tests {
         // A record edited by hand past the limits is pulled back inside them.
         let (stock2, _) = stock_tune(&dir, "ORIG_TWO.bin");
         let mut s2 = ready(open_for_editing(&stock2, None).unwrap());
-        s2.grids[Channel::Fuel.index()].adj[0][0] = 5.0;
+        s2.grids[Channel::Fuel.grid_index(0)].adj[0][0] = 5.0;
         let b2 = s2.build().unwrap();
         let e2 = dir.join("EDIT_ORIG_TWO.bin");
         s2.save(&b2, &e2).unwrap();

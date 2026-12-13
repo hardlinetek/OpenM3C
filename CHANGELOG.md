@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1
+
+The tune editor changes one map at a time. Nothing in the read, write or Identify path changed.
+
+### Tune Editor
+- **Fuel and Ignition are edited per map.** 0.5.0 wrote every Fuel and Ignition adjustment into both map-switch tables (Map 1 and Map 2). There is now a **Map 1 / Map 2** selector under the Fuel and Ignition tabs, each map has its own grid, and an adjustment changes only the map it was entered for. The other map is left byte for byte as it was. Oil has one map and is unchanged.
+- A dot beside **Map 1** or **Map 2** marks a map that has adjustments entered. **Copy to Map 2 / Map 1** makes the same adjustment in the other map when that is what you want.
+- The summary after saving lists what was applied to each map separately.
+- The `.adj` record now holds one grid per map (`fuel1`, `fuel2`, `ign1`, `ign2`, `oil`). A record saved by 0.5.0 still opens: it shows its values in both maps, which is what 0.5.0 did to the tune, and from there either map can be changed or zeroed on its own.
+
 ## 0.5.0
 
 Adds a tune editor. Nothing in the read, write or Identify path changed.
