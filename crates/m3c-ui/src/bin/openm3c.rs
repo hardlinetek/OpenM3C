@@ -27,7 +27,8 @@ use m3c_core::flasher::{
 };
 use m3c_core::editor::{open_for_editing, record_path, EditSession, OpenOutcome};
 use m3c_core::maps::{
-    channel_info, load_row_values, rpm_col_values, snap_adjustment, verified_software_list, AdjustMode,
+    cell_max, channel_info, load_row_values, rpm_col_values, snap_adjustment, snap_cell,
+    verified_software_list, AdjustMode, ADVANCE_FULL_RPM, ADVANCE_TIGHT_RPM, IGN_ADVANCE_HIGH_RPM,
     ApplyStats, Channel, GRID_COUNT, GRID_SLOTS, LOAD_LABELS,
 };
 use m3c_core::{CanTransport, M3cError, M3C_FLASH_SIZE};
@@ -1524,7 +1525,10 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                             None => LOAD_LABELS.get(r).copied().unwrap_or("").to_string(),
                         };
                         ui.label(RichText::new(label).color(dim).small());
-                        for v in row.iter_mut().take(ch.rpm_cols()) {
+                        for (c, v) in row.iter_mut().enumerate().take(ch.rpm_cols()) {
+                            // Ignition advance has a lower limit in the
+                            // columns from 7000 RPM up.
+                            let top = cell_max(ch, c);
                             // Blue adds (fuel, oil, advance), red takes away.
                             let colour = if *v > 0.0 {
                                 Color32::from_rgb(20, 90, 200)
@@ -1540,7 +1544,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                                         [cell_width, 22.0],
                                         egui::DragValue::new(v)
                                             .speed(def.step_small as f64 * 0.2)
-                                            .range(def.min_adj..=def.max_adj)
+                                            .range(def.min_adj..=top)
                                             .fixed_decimals(decimals)
                                             .suffix(unit_suffix(ch)),
                                     )
@@ -1549,7 +1553,7 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                             // Settle on a value the map can store once the
                             // drag or the typing is finished.
                             if resp.drag_stopped() || resp.lost_focus() {
-                                *v = snap_adjustment(ch, *v);
+                                *v = snap_cell(ch, c, *v);
                             }
                         }
                         ui.end_row();
@@ -1565,15 +1569,30 @@ fn draw_tune_editor(ctx: &egui::Context, ed: &mut TuneEditorUi) -> EditorAction 
                 Channel::Oil => "Each cell is one cell of the oil map. Same for both map-switch positions.",
             };
             ui.label(RichText::new(note).color(dim).small());
-            ui.label(
-                RichText::new(format!(
-                    "Limits: {}{unit} to {}{unit} per cell. Drag a cell, or click it and type.",
+            // Ignition advance is allowed further at low engine speed than at
+            // high, so its limits line names both.
+            let limits = if ch == Channel::Ignition {
+                format!(
+                    "Limits: {}\u{00B0} retard at any speed. Advance up to {}\u{00B0} at {:.0} RPM and below, {}\u{00B0} from {:.0} RPM up.",
+                    format_adjustment(ch, def.min_adj),
+                    format_adjustment(ch, def.max_adj),
+                    ADVANCE_FULL_RPM,
+                    format_adjustment(ch, IGN_ADVANCE_HIGH_RPM),
+                    ADVANCE_TIGHT_RPM
+                )
+            } else {
+                format!(
+                    "Limits: {}{unit} to {}{unit} per cell.",
                     format_adjustment(ch, def.min_adj),
                     format_adjustment(ch, def.max_adj),
                     unit = unit_suffix(ch)
-                ))
-                .color(dim)
-                .small(),
+                )
+            };
+            ui.label(RichText::new(limits).color(dim).small());
+            ui.label(
+                RichText::new("Drag a cell, or click it and type.")
+                    .color(dim)
+                    .small(),
             );
             ui.add_space(4.0);
             ui.label(
@@ -2471,8 +2490,10 @@ impl OpenM3cApp {
         };
         // What is saved is what can be stored: whole percent, whole ignition steps.
         for (ch, map) in GRID_SLOTS {
-            for v in ed.session.grids[ch.grid_index(map)].adj.iter_mut().flatten() {
-                *v = snap_adjustment(ch, *v);
+            for row in ed.session.grids[ch.grid_index(map)].adj.iter_mut() {
+                for (col, v) in row.iter_mut().enumerate() {
+                    *v = snap_cell(ch, col, *v);
+                }
             }
         }
         let built = match ed.session.build() {
